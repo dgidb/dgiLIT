@@ -4,16 +4,18 @@ The notebook and CLI use this API; no corpus-sized dataframe is constructed.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from contextlib import closing
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 import importlib.metadata
 import itertools
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 
-from .dgilit_models import InteractionClassificationPrompt, InteractionClassificationResult
+from .dgilit_models import evidence_matches_context, prepare_classification
 from .pmc import PMCArticle, PMCClient
 from .pmc_store import Store, ResourceLimit, digest, now
 
@@ -38,6 +40,28 @@ class PipelineConfig:
             raise ValueError("Invalid token budget/overlap")
 
 
+class CheckpointConfigurationError(ValueError):
+    """An existing checkpoint has no readable run configuration."""
+
+
+def _read_checkpoint_config(output: Path) -> PipelineConfig | None:
+    path = (output / "state.sqlite").absolute()
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+            row = db.execute("SELECT value FROM meta WHERE key='config'").fetchone() if has_meta else None
+    except sqlite3.Error as exc:
+        raise CheckpointConfigurationError(f"Could not read the saved run configuration from {path}.") from exc
+    if row is None:
+        raise CheckpointConfigurationError(f"Checkpoint {path} is missing its saved run configuration.")
+    try:
+        return PipelineConfig(**json.loads(row[0]))
+    except (TypeError, ValueError) as exc:
+        raise CheckpointConfigurationError(f"Checkpoint {path} has an invalid saved run configuration.") from exc
+
+
 def _model_revision(model_id):
     from huggingface_hub import try_to_load_from_cache
     path = try_to_load_from_cache(model_id, "config.json")
@@ -46,21 +70,16 @@ def _model_revision(model_id):
 
 class PMCPipeline:
     def __init__(self, output=DEFAULT_OUTPUT, config=None, client=None, pretagger=None,
-                 llm=None, min_free_bytes=10 * 1024**3, cache_bytes=10 * 1024**3):
+                 llm=None, min_free_bytes=10 * 1024**3, cache_bytes=10 * 1024**3, *, prompt_version=None):
         self.output = Path(output)
-        # Opening status/export with no config reuses the immutable saved configuration.
-        if config is None and (self.output / "state.sqlite").exists():
-            import sqlite3
-            with sqlite3.connect(self.output / "state.sqlite") as db:
-                row = db.execute("SELECT value FROM meta WHERE key='config'").fetchone()
-                config = PipelineConfig(**json.loads(row[0])) if row else None
-        self.config = config or PipelineConfig()
+        saved = _read_checkpoint_config(self.output)
+        config = config or saved or PipelineConfig()
+        self.config = replace(config, prompt_version=prompt_version) if prompt_version is not None else config
         self.store = Store(self.output, asdict(self.config))
         self.client = client or PMCClient()
         self.pretagger, self.llm = pretagger, llm
         self.min_free_bytes, self.cache_bytes = min_free_bytes, cache_bytes
-        self.prompt = InteractionClassificationPrompt(self.config.prompt_version)
-        self.schema = InteractionClassificationResult.model_json_schema()
+        self._classification = None
 
     def discover(self):
         with self.store.writer_lock():
@@ -162,6 +181,10 @@ class PMCPipeline:
             raise
 
     def _ensure_models(self):
+        if self._classification is None:
+            self._classification = prepare_classification(self.config.prompt_version)
+            self.prompt = self._classification.prompt
+            self.schema = self._classification.schema
         if self.llm is None:
             from .qwen import Qwen3JsonClient
             self.llm = Qwen3JsonClient(self.config.model_id, self.config.max_tokens, 0.0)
@@ -275,11 +298,9 @@ class PMCPipeline:
         try:
             payload = self.prompt.build_payload(context, task["drug"], task["gene"])
             response = self.llm.invoke_json(self.prompt.build_system_prompt(), self.prompt.build_user_prompt(payload), self.schema)
-            result = InteractionClassificationResult.model_validate(response.parsed_json)
-            evidence = " ".join((result.evidence or "").split()).strip('"“”')
-            verified = bool(evidence) and evidence.casefold() in " ".join(context.split()).casefold()
-            if result.interaction and not verified:
-                raise ValueError("Positive classification lacks a verifiable direct evidence quote")
+            result = self._classification.validate(response.parsed_json, context=context,
+                                                   candidate_drug=task["drug"], candidate_gene=task["gene"])
+            verified = evidence_matches_context(result.evidence, context)
             record = result.model_dump()
             record.update(evidence_in_context=verified, model_id=self.config.model_id,
                           prompt_version=self.config.prompt_version, temperature=0, enable_thinking=False,

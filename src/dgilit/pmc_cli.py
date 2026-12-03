@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 
-from .pmc_pipeline import DEFAULT_OUTPUT, PipelineConfig, PMCPipeline
+from .pmc_pipeline import CheckpointConfigurationError, DEFAULT_OUTPUT, PipelineConfig, PMCPipeline
 from .pmc_store import ResourceLimit
 
 
@@ -16,6 +16,7 @@ def main(argv=None):
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
     parser.add_argument("--start", help="Inclusive publication date YYYY-MM-DD (new runs)")
     parser.add_argument("--end", help="Inclusive publication date YYYY-MM-DD (new runs)")
+    parser.add_argument("--prompt-version", choices=["v1", "v2", "v3"], help="Prompt for new runs; v3 is opt-in")
     parser.add_argument("--pilot-only", action="store_true", help="Stop after the initial 100-article / 100-inference pilot")
     parser.add_argument("--max-calls", type=int, help="Optional explicit inference cap for the full phase, after pilot")
     parser.add_argument("--detach", action="store_true", help="Run in a detached process with durable run.log (run only)")
@@ -25,7 +26,10 @@ def main(argv=None):
     if bool(args.start) != bool(args.end):
         parser.error("Supply both --start and --end")
     config = PipelineConfig(start=args.start, end=args.end) if args.start else None
-    pipeline = PMCPipeline(args.output, config=config)
+    try:
+        pipeline = PMCPipeline(args.output, config=config, prompt_version=args.prompt_version)
+    except CheckpointConfigurationError as exc:
+        parser.error(str(exc))
     if args.detach:
         if args.command != "run":
             parser.error("--detach applies only to run")
