@@ -34,7 +34,9 @@ def load_vocabulary(ref_dir: Path = REF_DIR) -> dict[str, dict]:
     return vocabulary
 
 
-def assemble_system_prompt(version: str, prompt_dir: Path, ref_dir: Path = REF_DIR) -> str:
+def assemble_system_prompt(
+    version: str, prompt_dir: Path, ref_dir: Path = REF_DIR, *, vocabulary: dict[str, dict] | None = None,
+) -> str:
     """Also used by the review client to verify the actual system prompt hash."""
     template = (prompt_dir / f"{version}.text").read_text(encoding="utf-8")
     if version != "v3":
@@ -45,7 +47,8 @@ def assemble_system_prompt(version: str, prompt_dir: Path, ref_dir: Path = REF_D
         if not content:
             raise ValueError(f"Empty DGIdb reference: {filename}")
         sections.append(f"DGIdb reference: {filename}\n{content}")
-    vocabulary = load_vocabulary(ref_dir)
+    if vocabulary is None:
+        vocabulary = load_vocabulary(ref_dir)
     sections.append("DGIdb canonical interaction vocabulary:\n" + json.dumps(
         [{"name": name, "description": entry["description"],
           "alternate_descriptions": entry.get("alternate_descriptions", []),

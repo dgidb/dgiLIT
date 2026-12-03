@@ -17,7 +17,8 @@ class ContextNotFound(LookupError):
     pass
 
 
-ACTIVE = " FROM tasks t JOIN articles a ON a.pmcid=t.pmcid AND a.text_hash=t.article_hash "
+ARTICLE_JOIN = " FROM tasks t JOIN articles a ON a.pmcid=t.pmcid "
+ACTIVE = ARTICLE_JOIN + "AND a.text_hash=t.article_hash "
 POSITIVE = " t.status='done' AND json_extract(t.result,'$.interaction')=1 "
 COHORT = "CASE WHEN a.pilot=1 THEN 'pilot' ELSE 'beyond_pilot' END"
 
@@ -117,11 +118,18 @@ class Repository:
                 " ORDER BY t.updated_at DESC,t.id DESC LIMIT ? OFFSET ?", [*params,page_size,(page-1)*page_size])]
         return {"items": rows, "total": total, "page": page, "page_size": page_size, "read_at": utcnow()}
 
+    def require_positive_claim(self, task_id):
+        with self.connection() as db:
+            row = db.execute("SELECT 1" + ARTICLE_JOIN + "WHERE t.id=? AND " + POSITIVE + "LIMIT 1",
+                             (task_id,)).fetchone()
+            if row is None:
+                raise ContextNotFound("This positive context was not found.")
+
     def detail(self, task_id):
         with self.connection() as db:
             row = db.execute("""SELECT t.*,a.pmid,a.title,a.publication_year,a.license,a.coverage,
                 a.status article_status,a.text_hash current_article_hash,""" + COHORT + " cohort," +
-                "s.text_hash section_hash,s.metadata section_metadata FROM tasks t JOIN articles a ON a.pmcid=t.pmcid "
+                "s.text_hash section_hash,s.metadata section_metadata" + ARTICLE_JOIN +
                 "LEFT JOIN sections s ON s.id=t.section_id WHERE t.id=? AND " + POSITIVE, (task_id,)).fetchone()
             if row is None:
                 raise ContextNotFound("This positive context was not found.")

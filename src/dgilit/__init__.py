@@ -7,6 +7,7 @@ from .dgilit_models import (
     InteractionClassificationPrompt,
     InteractionClassificationResult,
     classification_result_model,
+    prepare_classification,
     validate_classification,
 )
 from .qwen import Qwen3JsonClient
@@ -49,6 +50,7 @@ __all__ = (
     "InteractionClassificationPrompt",
     "InteractionClassificationResult",
     "classification_result_model",
+    "prepare_classification",
     "validate_classification",
     "InteractionExtractionInput",
     "NormalizedConcept",

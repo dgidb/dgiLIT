@@ -90,9 +90,13 @@ class Qwen3JsonClient:
     def context_windows(self, prompt, context, drug, gene, schema, overlap=256):
         """Return character bounds whose complete prompts fit the model window."""
         from .text_windows import text_windows
+
+        system_prompt = prompt.build_system_prompt()
+
         def count(text):
             payload = prompt.build_payload(text, drug, gene)
-            return self.prompt_tokens(prompt.build_system_prompt(), prompt.build_user_prompt(payload), schema)
+            return self.prompt_tokens(system_prompt, prompt.build_user_prompt(payload), schema)
+
         if count(context) + self.max_tokens <= self._context_window:
             return [(0, len(context))]
         budget = self._context_window - self.max_tokens - count("") - 64

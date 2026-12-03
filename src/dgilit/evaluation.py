@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .dgilit_models import InteractionClassificationPrompt, classification_result_model, validate_classification
+from .dgilit_models import InteractionClassificationPrompt, prepare_classification
 from .pmc_store import digest
 
 
@@ -29,21 +29,25 @@ def reviewed_cases(rows):
 
 
 def run_comparison(rows, client, versions=("v2", "v3")):
-    cases = reviewed_cases(rows)
+    return _run_comparison(reviewed_cases(rows), client, (prepare_classification(v) for v in versions))
+
+
+def _run_comparison(cases, client, classifications):
     records = []
-    for version in versions:
-        prompt = InteractionClassificationPrompt(version)
+    for classification in classifications:
+        prompt = classification.prompt
+        version = prompt.version
         system = prompt.build_system_prompt()
-        schema = classification_result_model(version).model_json_schema()
+        prompt_hash = digest(system)
         for index, case in enumerate(cases, 1):
             record = {"id": case["id"], "version": version, "case_hash": digest(case),
-                      "prompt_hash": digest(system), "valid": False}
+                      "prompt_hash": prompt_hash, "valid": False}
             payload = prompt.build_payload(case["context"], case["drug"], case["gene"])
             try:
                 # Identical complete contexts; never silently truncate or compare different windows.
-                response = client.invoke_json(system, prompt.build_user_prompt(payload), schema)
+                response = client.invoke_json(system, prompt.build_user_prompt(payload), classification.schema)
                 record["raw_result"] = response.parsed_json
-                result = validate_classification(response.parsed_json, version=version,
+                result = classification.validate(response.parsed_json,
                     context=case["context"], candidate_drug=case["drug"], candidate_gene=case["gene"])
                 record.update(valid=True, result=result.model_dump())
             except Exception as exc:
@@ -137,7 +141,7 @@ def main(argv=None):
     parser.add_argument("--reuse-v2-from", type=Path, help="Reuse a verified matching v2 run; infer only v3")
     args = parser.parse_args(argv)
     rows = read_jsonl(args.benchmark)
-    reviewed_cases(rows)  # Validate before loading weights.
+    cases = reviewed_cases(rows)  # Validate before loading weights.
     args.output.mkdir(parents=True, exist_ok=False)
     metadata = {"model_id": args.model_id, "max_tokens": args.max_tokens, "temperature": 0,
                 "enable_thinking": False, "benchmark_sha256": hashlib.sha256(args.benchmark.read_bytes()).hexdigest()}
@@ -150,11 +154,13 @@ def main(argv=None):
         metadata.update(reused_v2_from=str(args.reuse_v2_from),
                         baseline_results_sha256=hashlib.sha256((args.reuse_v2_from / "results.jsonl").read_bytes()).hexdigest())
     (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + '\n')
+    classifications = {v: prepare_classification(v) for v in ('v2', 'v3')}
     (args.output / "system_prompts.json").write_text(json.dumps(
-        {v: InteractionClassificationPrompt(v).build_system_prompt() for v in ('v2', 'v3')}, indent=2) + '\n')
+        {v: setup.prompt.build_system_prompt() for v, setup in classifications.items()}, indent=2) + '\n')
     from .qwen import Qwen3JsonClient
     client = Qwen3JsonClient(args.model_id, args.max_tokens, 0.0)
-    records = baseline + run_comparison(rows, client, versions=("v3",) if baseline else ("v2", "v3"))
+    versions = ('v3',) if baseline else ('v2', 'v3')
+    records = baseline + _run_comparison(cases, client, (classifications[v] for v in versions))
     (args.output / "results.jsonl").write_text(''.join(json.dumps(r) + '\n' for r in records))
     (args.output / "report.json").write_text(json.dumps(summarize(rows, records), indent=2) + '\n')
 

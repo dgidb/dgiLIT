@@ -201,6 +201,18 @@ def test_ratings_allow_history_and_do_not_transfer_between_tasks(setup):
     assert client.get('/api/contexts/'+TASK(53)).json()['rating'] is None
 
 
+def test_rating_saves_skip_claim_detail(setup):
+    _,repo,_,client=setup
+    with patch.object(repo,'detail',side_effect=AssertionError('Rating saves do not need claim detail')) as detail:
+        for task in (TASK(1),TASK(63)):
+            route='/api/contexts/'+task+'/rating'
+            assert client.put(route,json={'rating':'down'}).status_code==200
+            reasons=['not_enough_evidence']
+            edit=client.put(route,json={'rating':'down','error_reasons':reasons})
+            assert edit.status_code==200 and edit.json()['error_reasons']==reasons
+        detail.assert_not_called()
+
+
 @pytest.mark.parametrize('body',[{'rating':'invalid'}, {'rating':True}, {'rating':1}, {}, {'rating':'up','extra':'not allowed'}])
 def test_invalid_rating_input_creates_no_store(setup,body):
     settings,_,_,client=setup
@@ -214,7 +226,11 @@ def test_missing_or_nonpositive_claim_cannot_be_rated(setup):
     assert client.put('/api/contexts/invalid/rating',json={'rating':'up'}).status_code==404
     with sqlite3.connect(settings.data_dir/'state.sqlite') as db:
         db.execute('UPDATE tasks SET result=? WHERE id=?',(json.dumps({'interaction':False}),TASK(1)))
+        db.execute('UPDATE tasks SET status=? WHERE id=?',('failed',TASK(3)))
+        db.execute('UPDATE tasks SET pmcid=? WHERE id=?',('PMC-missing',TASK(4)))
     assert client.put('/api/contexts/'+TASK(1)+'/rating',json={'rating':'up'}).status_code==404
+    assert client.put('/api/contexts/'+TASK(3)+'/rating',json={'rating':'up'}).status_code==404
+    assert client.put('/api/contexts/'+TASK(4)+'/rating',json={'rating':'up'}).status_code==404
     assert not settings.review_db.exists()
 
 

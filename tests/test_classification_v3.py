@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
 import shutil
@@ -8,7 +9,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from dgilit import InteractionClassificationPrompt, classification_result_model, validate_classification
+from pydantic import create_model
+from pydantic.json_schema import GenerateJsonSchema
+
+from dgilit import InteractionClassificationPrompt, classification_result_model, prepare_classification, validate_classification
 from dgilit.evaluation import load_v2_baseline, reviewed_cases, run_comparison, summarize
 from dgilit.pmc_pipeline import PMCPipeline, PipelineConfig
 from dgilit.references import REF_DIR, assemble_system_prompt, load_vocabulary
@@ -69,19 +73,58 @@ class ClassificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'duplicate'):
                 load_vocabulary(refs)
 
+    def test_prepared_v3_reuses_reference_model_and_schema(self):
+        expected_prompt = InteractionClassificationPrompt('v3').build_system_prompt()
+        expected_model = classification_result_model('v3')
+        expected_schema = json.dumps(expected_model.model_json_schema())
+        inputs = {key: value for key, value in self.payload.items() if key != 'version'}
+
+        with (
+            patch('dgilit.dgilit_models.load_vocabulary', wraps=load_vocabulary) as load,
+            patch('dgilit.references.load_vocabulary', wraps=load_vocabulary) as reload,
+            patch('dgilit.dgilit_models.assemble_system_prompt', wraps=assemble_system_prompt) as assemble,
+            patch('dgilit.dgilit_models.create_model', wraps=create_model) as create,
+            patch.object(GenerateJsonSchema, 'generate', autospec=True,
+                         side_effect=GenerateJsonSchema.generate) as generate,
+        ):
+            prepared = prepare_classification('v3')
+            for _ in range(2):
+                self.assertEqual(prepared.prompt.build_system_prompt(), expected_prompt)
+                schema = prepared.result_model.model_json_schema()
+                self.assertEqual(json.dumps(schema), expected_schema)
+                schema['properties'].clear()
+                parsed = prepared.result_model.model_validate(self.positive)
+                self.assertEqual(prepared.validate(parsed, **inputs).model_dump(), self.positive)
+            with self.assertRaisesRegex(ValueError, 'Interaction type and directionality disagree'):
+                prepared.validate(self.positive | {'directionality': 'activating'}, **inputs)
+            self.assertEqual(json.dumps(prepared.schema), expected_schema)
+            for operation in (load, assemble, create, generate):
+                self.assertEqual(operation.call_count, 1)
+            reload.assert_not_called()
+        self.assertEqual(prepared.result_model.model_json_schema(by_alias=False, mode='serialization'),
+                         expected_model.model_json_schema(by_alias=False, mode='serialization'))
+
     def test_reference_change_invalidates_execution_fingerprint(self):
         from test_pmc_pipeline import FakeClient, FakeTagger, FakeLLM
         with tempfile.TemporaryDirectory() as temp:
-            p = PMCPipeline(Path(temp) / 'run', PipelineConfig(prompt_version='v3'),
-                            client=FakeClient({}), pretagger=FakeTagger(), llm=FakeLLM())
-            with patch('dgilit.pmc_pipeline._model_revision', return_value='test'):
-                p._ensure_models()
-                del p.execution_hash
-                system = p.prompt.build_system_prompt()
-                with patch.object(p.prompt, 'build_system_prompt', return_value=system + '\nchanged reference'):
+            refs = Path(temp) / 'ref'
+            shutil.copytree(REF_DIR, refs)
+            output = Path(temp) / 'run'
+            backends = dict(client=FakeClient({}), pretagger=FakeTagger(), llm=FakeLLM())
+            with (patch.object(InteractionClassificationPrompt, 'REF_DIR', refs),
+                  patch('dgilit.pmc_pipeline._model_revision', return_value='test')):
+                p = PMCPipeline(output, PipelineConfig(prompt_version='v3'), **backends)
+                with closing(p.store.db):
+                    p._ensure_models()
+                    system = p.prompt.build_system_prompt()
+                    with (refs / 'data_model.md').open('a') as f:
+                        f.write('\nChanged reference.')
+                    self.assertEqual(p.prompt.build_system_prompt(), system)
+                reopened = PMCPipeline(output, **backends)
+                with closing(reopened.store.db):
+                    self.assertNotEqual(reopened.prompt.build_system_prompt(), system)
                     with self.assertRaisesRegex(ValueError, 'new output directory'):
-                        p._ensure_models()
-            p.store.db.close()
+                        reopened._ensure_models()
 
     def test_pipeline_rejects_malformed_and_accepts_valid_v3(self):
         from test_pmc_pipeline import FakeClient, FakeTagger, article
@@ -125,7 +168,9 @@ class ClassificationTests(unittest.TestCase):
         prompt = InteractionClassificationPrompt('v3')
         schema = classification_result_model('v3').model_json_schema()
         text = 'Long article context. ' * 1500
-        windows = client.context_windows(prompt, text, 'Drug', 'GENE', schema)
+        with patch.object(prompt, 'build_system_prompt', wraps=prompt.build_system_prompt) as render:
+            windows = client.context_windows(prompt, text, 'Drug', 'GENE', schema)
+            render.assert_called_once_with()
         self.assertGreater(len(windows), 1)
         self.assertEqual(windows[0][0], 0)
         self.assertEqual(windows[-1][1], len(text))

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from wags_llm.prompts import BasePromptTemplate
@@ -31,7 +33,18 @@ class RunResult:
 
 
 class _V3Result(InteractionClassificationResult):
+    _directionalities: ClassVar[Mapping[str, str]]
+    _default_schema: ClassVar[dict[str, Any] | None] = None
+
     interaction: bool = Field(strict=True)
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        # WAGS requests the default schema on every cache miss.
+        schema = cls.__dict__.get("_default_schema")
+        if schema is not None and not args and not kwargs:
+            return deepcopy(schema)
+        return super().model_json_schema(*args, **kwargs)
 
     @model_validator(mode="after")
     def check_decision(self):
@@ -45,7 +58,7 @@ class _V3Result(InteractionClassificationResult):
                 raise ValueError("Positive decisions require evidence")
             if self.interaction_type is None or self.directionality is None:
                 raise ValueError("Positive decisions require type and directionality")
-            expected = load_vocabulary()[self.interaction_type]["directionality"]
+            expected = self._directionalities[self.interaction_type]
             if expected != "unclear" and self.directionality != expected:
                 raise ValueError("Interaction type and directionality disagree")
         return self
@@ -55,20 +68,32 @@ def classification_result_model(version: str) -> type[InteractionClassificationR
     """Select the strict v3 contract without changing legacy parsing."""
     if version != "v3":
         return InteractionClassificationResult
-    labels = tuple(sorted(load_vocabulary()))
-    return create_model(
+    return _v3_result_model(load_vocabulary())
+
+
+def _v3_result_model(vocabulary: dict[str, dict]) -> type[_V3Result]:
+    labels = tuple(sorted(vocabulary))
+    model = create_model(
         "InteractionClassificationResultV3", __base__=_V3Result,
         interaction_type=(Literal[labels] | None, ...),
         directionality=(Literal["activating", "inhibiting", "unclear"] | None, ...),
     )
+    model._directionalities = MappingProxyType({name: entry["directionality"] for name, entry in vocabulary.items()})
+    return model
 
 
 def validate_classification(value, *, version: str, context: str,
                             candidate_drug: str, candidate_gene: str):
     """Validate a result against its source; shared by pipelines and direct runners."""
+    return _validate_classification(value, classification_result_model(version), version=version,
+                                    context=context, candidate_drug=candidate_drug, candidate_gene=candidate_gene)
+
+
+def _validate_classification(value, result_model: type[InteractionClassificationResult], *,
+                             version: str, context: str, candidate_drug: str, candidate_gene: str):
     if isinstance(value, BaseModel):
         value = value.model_dump()
-    result = classification_result_model(version).model_validate(value)
+    result = result_model.model_validate(value)
     if version == "v3" and (result.drug != candidate_drug or result.gene != candidate_gene):
         raise ValueError("Classification changed candidate identity")
     evidence = " ".join((result.evidence or "").split()).strip('\"“”')
@@ -93,12 +118,18 @@ class InteractionClassificationPrompt(BasePromptTemplate):
 
     def __init__(self, version: str):
         self.version = version
+        self._system_prompt: str | None = None
 
     @property
     def prompt_path(self) -> Path:
         return self.PROMPT_DIR / f"{self.version}.text"
 
     def build_system_prompt(self) -> str:
+        if self._system_prompt is not None:
+            return self._system_prompt
+        return self._assemble_system_prompt()
+
+    def _assemble_system_prompt(self, *, vocabulary: dict[str, dict] | None = None) -> str:
         if not self.prompt_path.exists():
             available_versions = sorted(
                 p.stem for p in self.PROMPT_DIR.glob("*.text")
@@ -109,7 +140,7 @@ class InteractionClassificationPrompt(BasePromptTemplate):
                 f"Available versions: {available_versions}"
             )
 
-        return assemble_system_prompt(self.version, self.PROMPT_DIR, self.REF_DIR)
+        return assemble_system_prompt(self.version, self.PROMPT_DIR, self.REF_DIR, vocabulary=vocabulary)
 
     def build_user_prompt(self, payload: Mapping[str, Any]) -> str:
         return (
@@ -132,3 +163,32 @@ class InteractionClassificationPrompt(BasePromptTemplate):
             "candidate_drug": candidate_drug,
             "candidate_gene": candidate_gene,
         }
+
+
+@dataclass(frozen=True)
+class PreparedClassification:
+    """The prompt and result contract pinned to one inference run."""
+
+    prompt: InteractionClassificationPrompt
+    result_model: type[InteractionClassificationResult]
+    schema: dict[str, Any]
+
+    def validate(self, value, *, context: str, candidate_drug: str, candidate_gene: str):
+        return _validate_classification(value, self.result_model, version=self.prompt.version,
+                                        context=context, candidate_drug=candidate_drug, candidate_gene=candidate_gene)
+
+
+def prepare_classification(version: str) -> PreparedClassification:
+    """Assemble the prompt and schema before starting inference."""
+    prompt = InteractionClassificationPrompt(version)
+    if version == "v3":
+        vocabulary = load_vocabulary(prompt.REF_DIR)
+        prompt._system_prompt = prompt._assemble_system_prompt(vocabulary=vocabulary)
+        model = _v3_result_model(vocabulary)
+        schema = model.model_json_schema()
+        model._default_schema = deepcopy(schema)
+    else:
+        prompt._system_prompt = prompt.build_system_prompt()
+        model = classification_result_model(version)
+        schema = model.model_json_schema()
+    return PreparedClassification(prompt, model, schema)
