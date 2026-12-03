@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,8 +15,9 @@ from pydantic import create_model
 from pydantic.json_schema import GenerateJsonSchema
 
 from dgilit import InteractionClassificationPrompt, classification_result_model, prepare_classification, validate_classification
-from dgilit.evaluation import load_v2_baseline, reviewed_cases, run_comparison, summarize
-from dgilit.pmc_pipeline import PMCPipeline, PipelineConfig
+from dgilit.evaluation import load_v2_baseline, main as evaluate, reviewed_cases, run_comparison, summarize
+from dgilit.pmc_cli import main as pmc_command
+from dgilit.pmc_pipeline import CheckpointConfigurationError, PMCPipeline, PipelineConfig
 from dgilit.references import REF_DIR, assemble_system_prompt, load_vocabulary
 
 
@@ -122,9 +125,9 @@ class ClassificationTests(unittest.TestCase):
                     self.assertEqual(p.prompt.build_system_prompt(), system)
                 reopened = PMCPipeline(output, **backends)
                 with closing(reopened.store.db):
-                    self.assertNotEqual(reopened.prompt.build_system_prompt(), system)
                     with self.assertRaisesRegex(ValueError, 'new output directory'):
                         reopened._ensure_models()
+                    self.assertNotEqual(reopened.prompt.build_system_prompt(), system)
 
     def test_pipeline_rejects_malformed_and_accepts_valid_v3(self):
         from test_pmc_pipeline import FakeClient, FakeTagger, article
@@ -149,14 +152,61 @@ class ClassificationTests(unittest.TestCase):
             p.store.db.close()
 
     def test_cli_selects_v3_and_keeps_saved_runs(self):
-        from dgilit.pmc_cli import main
         with tempfile.TemporaryDirectory() as temp:
-            main(['status', '--output', temp, '--prompt-version', 'v3'])
+            command = ['status', '--output', temp, '--prompt-version', 'v3']
+            self.assertEqual(pmc_command(command + ['--start', '2020-01-01', '--end', '2020-12-31']), 0)
+            self.assertEqual(pmc_command(command), 0)
             p = PMCPipeline(temp)
-            self.assertEqual(p.config.prompt_version, 'v3')
-            p.store.db.close()
+            with closing(p.store.db):
+                self.assertEqual(p.config.prompt_version, 'v3')
+                self.assertEqual(p.config.start, '2020-01-01')
             with self.assertRaises(ValueError):
-                main(['status', '--output', temp, '--prompt-version', 'v2'])
+                pmc_command(['status', '--output', temp, '--prompt-version', 'v2'])
+
+    def test_checkpoint_access_without_v3_references(self):
+        from test_pmc_pipeline import FakeClient, FakeTagger, FakeLLM, article
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / 'run'
+            llm = FakeLLM()
+            p = PMCPipeline(output, PipelineConfig(start='2020-01-01', end='2020-12-31', prompt_version='v3'),
+                            client=FakeClient({'PMC1': article()}), pretagger=FakeTagger(), llm=llm,
+                            min_free_bytes=0, cache_bytes=100000)
+            with (closing(p.store.db), patch('dgilit.pmc_pipeline._model_revision', return_value='test'),
+                  patch.object(llm, 'invoke_json', return_value=SimpleNamespace(parsed_json=self.positive))):
+                self.assertEqual(p.run()['tasks'], {'done': 1})
+
+            with (patch.object(InteractionClassificationPrompt, 'REF_DIR', Path(temp) / 'missing'),
+                  patch('dgilit.qwen.Qwen3JsonClient') as qwen,
+                  patch('dgilit.tagging.BioBertEntityTagger') as tagger,
+                  patch('dgilit.pmc_store.Store.check_space')):
+                args = ['--output', str(output)]
+                with redirect_stdout(StringIO()) as status:
+                    self.assertEqual(pmc_command(['status', *args]), 0)
+                self.assertEqual(json.loads(status.getvalue())['tasks'], {'done': 1})
+                with redirect_stdout(StringIO()) as export:
+                    self.assertEqual(pmc_command(['export', *args]), 0)
+                self.assertEqual(json.loads(export.getvalue())['datasets']['classifications']['rows'], 1)
+                with self.assertRaisesRegex(FileNotFoundError, 'interaction_vocabulary.json'):
+                    pmc_command(['run', *args])
+                qwen.assert_not_called()
+                tagger.assert_not_called()
+
+    def test_cli_reports_missing_checkpoint_configuration(self):
+        for create_meta in (False, True):
+            with self.subTest(create_meta=create_meta), tempfile.TemporaryDirectory() as temp:
+                database = Path(temp) / 'state.sqlite'
+                with closing(sqlite3.connect(database)) as db:
+                    if create_meta:
+                        db.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                original = database.read_bytes()
+                with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                    pmc_command(['status', '--output', temp, '--prompt-version', 'v3'])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f'Checkpoint {database} is missing its saved run configuration', stderr.getvalue())
+                self.assertNotIn('Traceback', stderr.getvalue())
+                with self.assertRaises(CheckpointConfigurationError):
+                    PMCPipeline(temp, PipelineConfig(prompt_version='v3'))
+                self.assertEqual(database.read_bytes(), original)
 
     def test_v3_reference_overhead_is_included_in_context_budget(self):
         from dgilit.qwen import Qwen3JsonClient
@@ -236,6 +286,32 @@ class ClassificationTests(unittest.TestCase):
             (root / 'results.jsonl').write_text(json.dumps(record) + '\n')
             with self.assertRaisesRegex(ValueError, 'context, labels or prompt'):
                 load_v2_baseline(root, [case], metadata)
+
+    def test_evaluation_can_retry_same_output_after_model_startup_failure(self):
+        case = dict(id='case', drug='Drug', gene='GENE', context='Drug inhibits GENE.',
+                    review_status='reviewed', reviewer='curator', expected_interaction=True)
+        client = SimpleNamespace(invoke_json=lambda *args: SimpleNamespace(parsed_json=self.positive))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            benchmark = root / 'benchmark.jsonl'
+            benchmark.write_text(json.dumps(case) + '\n')
+            output = root / 'comparisons' / 'run'
+            args = [str(benchmark), '--output', str(output)]
+            with (patch('dgilit.pmc_pipeline._model_revision', return_value='test'),
+                  patch('importlib.metadata.version', return_value='test'),
+                  patch('dgilit.qwen.Qwen3JsonClient', side_effect=[RuntimeError('model startup failed'), client]) as qwen):
+                with self.assertRaisesRegex(RuntimeError, 'model startup failed'):
+                    evaluate(args)
+                self.assertEqual(list(output.parent.iterdir()), [])
+                evaluate(args)
+                artifacts = {p.name: p.read_bytes() for p in output.iterdir()}
+                self.assertEqual(set(artifacts), {'metadata.json', 'system_prompts.json', 'results.jsonl', 'report.json'})
+                self.assertEqual(json.loads(artifacts['report.json'])['v3']['counts']['tp'], 1)
+                with self.assertRaises(FileExistsError):
+                    evaluate(args)
+                self.assertEqual(qwen.call_count, 2)
+                self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, artifacts)
+                self.assertEqual(list(output.parent.iterdir()), [output])
 
 
 if __name__ == '__main__':

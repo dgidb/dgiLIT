@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import subprocess
 import sys
 
-from .pmc_pipeline import DEFAULT_OUTPUT, PipelineConfig, PMCPipeline
+from .pmc_pipeline import CheckpointConfigurationError, DEFAULT_OUTPUT, PipelineConfig, PMCPipeline
 from .pmc_store import ResourceLimit
 
 
@@ -27,15 +26,10 @@ def main(argv=None):
     if bool(args.start) != bool(args.end):
         parser.error("Supply both --start and --end")
     config = PipelineConfig(start=args.start, end=args.end) if args.start else None
-    if args.prompt_version:
-        from dataclasses import replace
-        saved = config or PipelineConfig()
-        if config is None and (Path(args.output) / "state.sqlite").exists():
-            import sqlite3
-            with sqlite3.connect(Path(args.output) / "state.sqlite") as db:
-                saved = PipelineConfig(**json.loads(db.execute("SELECT value FROM meta WHERE key='config'").fetchone()[0]))
-        config = replace(saved, prompt_version=args.prompt_version)
-    pipeline = PMCPipeline(args.output, config=config)
+    try:
+        pipeline = PMCPipeline(args.output, config=config, prompt_version=args.prompt_version)
+    except CheckpointConfigurationError as exc:
+        parser.error(str(exc))
     if args.detach:
         if args.command != "run":
             parser.error("--detach applies only to run")

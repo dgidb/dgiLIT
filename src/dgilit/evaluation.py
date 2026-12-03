@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import errno
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .dgilit_models import InteractionClassificationPrompt, prepare_classification
 from .pmc_store import digest
@@ -132,17 +134,7 @@ def summarize(rows, records):
     return report
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("benchmark", type=Path)
-    parser.add_argument("--output", type=Path, required=True, help="New directory for results and report")
-    parser.add_argument("--model-id", default="mlx-community/Qwen3-14B-4bit")
-    parser.add_argument("--max-tokens", type=int, default=1000)
-    parser.add_argument("--reuse-v2-from", type=Path, help="Reuse a verified matching v2 run; infer only v3")
-    args = parser.parse_args(argv)
-    rows = read_jsonl(args.benchmark)
-    cases = reviewed_cases(rows)  # Validate before loading weights.
-    args.output.mkdir(parents=True, exist_ok=False)
+def _write_comparison(args, rows, cases, output):
     metadata = {"model_id": args.model_id, "max_tokens": args.max_tokens, "temperature": 0,
                 "enable_thinking": False, "benchmark_sha256": hashlib.sha256(args.benchmark.read_bytes()).hexdigest()}
     from .pmc_pipeline import _model_revision
@@ -153,16 +145,47 @@ def main(argv=None):
     if args.reuse_v2_from:
         metadata.update(reused_v2_from=str(args.reuse_v2_from),
                         baseline_results_sha256=hashlib.sha256((args.reuse_v2_from / "results.jsonl").read_bytes()).hexdigest())
-    (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + '\n')
+    (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + '\n')
     classifications = {v: prepare_classification(v) for v in ('v2', 'v3')}
-    (args.output / "system_prompts.json").write_text(json.dumps(
+    (output / "system_prompts.json").write_text(json.dumps(
         {v: setup.prompt.build_system_prompt() for v, setup in classifications.items()}, indent=2) + '\n')
     from .qwen import Qwen3JsonClient
     client = Qwen3JsonClient(args.model_id, args.max_tokens, 0.0)
     versions = ('v3',) if baseline else ('v2', 'v3')
     records = baseline + _run_comparison(cases, client, (classifications[v] for v in versions))
-    (args.output / "results.jsonl").write_text(''.join(json.dumps(r) + '\n' for r in records))
-    (args.output / "report.json").write_text(json.dumps(summarize(rows, records), indent=2) + '\n')
+    (output / "results.jsonl").write_text(''.join(json.dumps(r) + '\n' for r in records))
+    (output / "report.json").write_text(json.dumps(summarize(rows, records), indent=2) + '\n')
+
+
+def _require_new_output(output):
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(errno.EEXIST, "Evaluation output already exists", str(output))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("benchmark", type=Path)
+    parser.add_argument("--output", type=Path, required=True, help="New directory for results and report")
+    parser.add_argument("--model-id", default="mlx-community/Qwen3-14B-4bit")
+    parser.add_argument("--max-tokens", type=int, default=1000)
+    parser.add_argument("--reuse-v2-from", type=Path, help="Reuse a verified matching v2 run; infer only v3")
+    args = parser.parse_args(argv)
+    rows = read_jsonl(args.benchmark)
+    cases = reviewed_cases(rows)  # Validate before loading weights.
+    output = args.output
+    _require_new_output(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".dgilit-evaluation-") as temporary:
+        staged = Path(temporary) / "results"
+        staged.mkdir()
+        _write_comparison(args, rows, cases, staged)
+        _require_new_output(output)
+        try:
+            staged.rename(output)
+        except OSError:
+            # Report a concurrent publication as an existing output.
+            _require_new_output(output)
+            raise
 
 
 if __name__ == "__main__":
