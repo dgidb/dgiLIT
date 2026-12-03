@@ -93,8 +93,11 @@ def create_app(settings=None, repository=None, provider=None):
         if not re.fullmatch(r"[a-f0-9]{64}", task_id):
             raise ContextNotFound("This positive context was not found.")
         repo.require_positive_claim(task_id)
-        return ratings.set(task_id, assessment.rating,
-                           assessment.error_reasons if "error_reasons" in assessment.model_fields_set else None)
+        reasons_supplied = "error_reasons" in assessment.model_fields_set
+        # Omission preserves reasons on an existing thumbs-down assessment.
+        # An empty list clears them.
+        reasons = assessment.error_reasons if reasons_supplied else None
+        return ratings.set(task_id, assessment.rating, reasons)
 
     @app.get("/api/contexts/{task_id}/source", response_model=SourceResult)
     def cached_source(task_id: str):

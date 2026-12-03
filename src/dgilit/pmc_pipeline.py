@@ -15,7 +15,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .dgilit_models import prepare_classification
+from .dgilit_models import evidence_matches_context, prepare_classification
 from .pmc import PMCArticle, PMCClient
 from .pmc_store import Store, ResourceLimit, digest, now
 
@@ -300,10 +300,7 @@ class PMCPipeline:
             response = self.llm.invoke_json(self.prompt.build_system_prompt(), self.prompt.build_user_prompt(payload), self.schema)
             result = self._classification.validate(response.parsed_json, context=context,
                                                    candidate_drug=task["drug"], candidate_gene=task["gene"])
-            evidence = " ".join((result.evidence or "").split()).strip('"“”')
-            verified = bool(evidence) and evidence.casefold() in " ".join(context.split()).casefold()
-            if result.interaction and not verified:
-                raise ValueError("Positive classification lacks a verifiable direct evidence quote")
+            verified = evidence_matches_context(result.evidence, context)
             record = result.model_dump()
             record.update(evidence_in_context=verified, model_id=self.config.model_id,
                           prompt_version=self.config.prompt_version, temperature=0, enable_thinking=False,

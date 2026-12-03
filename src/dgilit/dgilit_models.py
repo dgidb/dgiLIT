@@ -82,6 +82,12 @@ def _v3_result_model(vocabulary: dict[str, dict]) -> type[_V3Result]:
     return model
 
 
+def evidence_matches_context(evidence: str | None, context: str) -> bool:
+    """Match evidence after trimming quotation marks and normalizing whitespace and case."""
+    quote = " ".join((evidence or "").split()).strip('"“”')
+    return bool(quote) and quote.casefold() in " ".join(context.split()).casefold()
+
+
 def validate_classification(value, *, version: str, context: str,
                             candidate_drug: str, candidate_gene: str):
     """Validate a result against its source; shared by pipelines and direct runners."""
@@ -96,8 +102,7 @@ def _validate_classification(value, result_model: type[InteractionClassification
     result = result_model.model_validate(value)
     if version == "v3" and (result.drug != candidate_drug or result.gene != candidate_gene):
         raise ValueError("Classification changed candidate identity")
-    evidence = " ".join((result.evidence or "").split()).strip('\"“”')
-    verified = bool(evidence) and evidence.casefold() in " ".join(context.split()).casefold()
+    verified = evidence_matches_context(result.evidence, context)
     if result.interaction and not verified:
         raise ValueError("Positive classification lacks a verifiable direct evidence quote")
     if version == "v3" and result.evidence and not verified:
