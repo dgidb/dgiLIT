@@ -456,3 +456,20 @@ def test_all_error_reason_codes_and_historical_task_isolation(setup):
     assert client.put('/api/contexts/'+TASK(63)+'/rating',json={'rating':'down','error_reasons':reasons}).json()['error_reasons']==reasons
     assert client.get('/api/contexts/'+TASK(63)).json()['error_reasons']==reasons
     assert client.get('/api/contexts/'+TASK(53)).json()['error_reasons']==[]
+
+
+def test_evidence_checked_feed_excludes_rejections_and_legacy_rows(setup: tuple) -> None:
+    settings, _, _, client = setup
+    with sqlite3.connect(settings.data_dir / "state.sqlite") as db:
+        db.execute("UPDATE tasks SET result=json_remove(result,'$.evidence_in_context') WHERE id=?", (TASK(2),))
+        db.execute("UPDATE tasks SET result=json_set(result,'$.evidence_in_context',json('false')) WHERE id=?", (TASK(4),))
+    assert client.get("/api/contexts?view=checked").json()["total"] == 61
+    assert client.put(f"/api/contexts/{TASK(1)}/rating", json={"rating": "up"}).is_success
+    assert client.put(f"/api/contexts/{TASK(3)}/rating", json={"rating": "down"}).is_success
+    checked = client.get("/api/contexts?view=checked&page_size=1").json()
+    assert checked["total"] == 60 and checked["items"][0]["task_id"] == TASK(1)
+    assert client.get("/api/contexts?view=checked&page_size=1&page=2").json()["items"][0]["task_id"] != TASK(1)
+    remaining = client.get("/api/contexts?view=checked&page_size=100").json()["items"]
+    assert not {TASK(2), TASK(3)} & {row["task_id"] for row in remaining}
+    assert remaining[-1]["task_id"] == TASK(4) and remaining[-1]["evidence_verified"] is False
+    assert client.get("/api/contexts?view=all").json()["total"] == 62

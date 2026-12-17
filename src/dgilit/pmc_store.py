@@ -132,7 +132,7 @@ class Store:
     def evict_cache(self, maximum, protect=None):
         total = self.db.execute("SELECT coalesce(sum(bytes),0) FROM cached_text").fetchone()[0]
         files = self.db.execute('''SELECT c.pmcid,c.bytes FROM cached_text c JOIN articles a ON a.pmcid=c.pmcid
-            WHERE a.status IN ('complete','complete_partial','no_candidates','no_text') ORDER BY c.touched''')
+            WHERE a.status IN ('complete','complete_partial','no_candidates','no_text','triage_skipped') ORDER BY c.touched''')
         for pmcid, size in files:
             if total <= maximum:
                 break
@@ -143,17 +143,38 @@ class Store:
                     self.db.execute("DELETE FROM cached_text WHERE pmcid=?", (pmcid,))
                 total -= size
 
-    def status(self):
+    def _paper_triage_counts(self) -> dict[str, int]:
+        exists = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_triage'"
+        ).fetchone()
+        if exists is None:
+            return {"deferred": 0, "passed": 0}
+
+        row = self.db.execute("""
+            WITH latest AS (
+                SELECT max(t.rowid) AS decision_id
+                FROM paper_triage t
+                JOIN articles a ON a.pmcid=t.pmcid AND a.text_hash=t.text_hash
+                GROUP BY t.pmcid
+            )
+            SELECT count(*) FILTER (WHERE t.likely_hit=0) AS deferred,
+                   count(*) FILTER (WHERE t.likely_hit=1) AS passed
+            FROM latest l JOIN paper_triage t ON t.rowid=l.decision_id
+            """).fetchone()
+        return {"deferred": row["deferred"], "passed": row["passed"]}
+
+    def status(self) -> dict[str, object]:
         counts = lambda sql: {row[0]: row[1] for row in self.db.execute(sql)}
         articles = counts("SELECT status,count(*) FROM articles GROUP BY status")
         tasks = counts("SELECT t.status,count(*) FROM tasks t JOIN articles a ON t.pmcid=a.pmcid AND t.article_hash=a.text_hash GROUP BY t.status")
         failures = self.db.execute("SELECT count(*) FROM failures WHERE resolved=0").fetchone()[0]
         discovery_complete = self.meta("discovery_complete", False)
-        terminal = {"complete", "complete_partial", "no_candidates", "no_text", "failed"}
+        terminal = {"complete", "complete_partial", "no_candidates", "no_text", "failed", "triage_skipped"}
         cohort_terminal = discovery_complete and not (set(articles) - terminal)
         return {
             "updated_at": now(), "discovery_complete": discovery_complete,
             "corpus_articles": sum(articles.values()), "articles": articles, "tasks": tasks,
+            "paper_triage": self._paper_triage_counts(),
             "coverage": counts("SELECT coalesce(coverage,'not_fetched'),count(*) FROM articles GROUP BY coverage"),
             "unresolved_failure_events": failures,
             "all_articles_terminal": cohort_terminal,

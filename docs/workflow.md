@@ -12,6 +12,7 @@ flowchart TD
     subgraph PACKAGE["Python package: extraction"]
         CLI["pmc_cli.py → PMCPipeline<br/>Discover → pilot → full cohort; resume / retry"]
         FETCH["pmc.py + pubmed.py<br/>Retrieve and parse abstract / body sections"]
+        TRIAGE["Optional paper_triage.py<br/>Qwen and screen keywords → extraction gate"]
         TAG["tagging/ + text_windows.py<br/>BioBERT mentions → VICC normalized concepts"]
         TASK["pmc_pipeline.py + qwen.py<br/>Section drug × gene pairs → context tasks"]
         CLASSIFY["Prompt v2 + Qwen3-14B on MLX / Metal<br/>Parse JSON, validate schema and positive evidence"]
@@ -34,6 +35,9 @@ flowchart TD
     NCBI -->|"PMC XML; linked PubMed abstract fallback"| FETCH
     CLI -->|"Orchestrates retrieval and processing"| FETCH
     FETCH -->|"Section text + article metadata"| TAG
+    FETCH -.->|"Cached text with paper triage enabled"| TRIAGE
+    TRIAGE -.->|"Validated high-yield paper"| TAG
+    TRIAGE -.->|"Paper decisions"| STATE
     FETCH -->|"Compressed article text"| CACHE
     TAG -->|"Concept IDs, labels, mention spans and scores"| TASK
     TASK -->|"One drug + one gene + one context"| CLASSIFY
@@ -53,6 +57,13 @@ flowchart TD
 ```
 
 **The client loads `state.sqlite` directly through the API. Parquet export is a separate output.** The extractor and browser are independent processes. New saved results appear after a search, page change, or manual refresh; there is no push subscription.
+
+With `--paper-triage`, the extractor classifies retrieved papers before
+entity tagging. Only papers with a validated `3+` pair-yield prediction proceed
+to DGI evaluation. The [paper triage guide](foundation-pilot.md#automatic-background-triage)
+describes the model and checkpoint records. Claim Explorer’s **Evidence checked**
+view hides curator-rejected claims and flags quotes that do not match the source text verbatim.
+A paper's priority is independent of the eligibility of its claims.
 
 ## Inside the Python package
 

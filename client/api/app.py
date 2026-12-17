@@ -72,10 +72,11 @@ def create_app(settings=None, repository=None, provider=None):
     def contexts(drug: str = Query("", max_length=200), gene: str = Query("", max_length=200),
                  article: str = Query("", max_length=300), cohort: Literal["all", "pilot", "beyond_pilot"] = "all",
                  coverage: Literal["all", "full_text", "abstract_only"] = "all",
+                 view: Literal["all", "checked"] = "all",
                  rating: Literal["all", "up", "hide_down"] = "all",
                  page: int = Query(1, ge=1, le=10000000), page_size: int = Query(50, ge=1, le=100)):
         value = repo.contexts(drug=drug.strip(), gene=gene.strip(), article=article.strip(), cohort=cohort,
-                             coverage=coverage, rating_filter=rating, review_db=settings.review_db,
+                             coverage=coverage, view=view, rating_filter=rating, review_db=settings.review_db,
                              page=page, page_size=page_size)
         page_ratings = ratings.get_many([row["task_id"] for row in value["items"]])
         for row in value["items"]:

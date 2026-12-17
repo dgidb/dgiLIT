@@ -389,3 +389,98 @@ class TextAndRetrievalTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_strict_paper_triage_extracts_only_hits_and_can_resume(tmp_path: Path) -> None:
+    ids = [f"PMC{i}" for i in range(1, 7)]
+    client = FakeClient({pmcid: article(pmcid) for pmcid in ids})
+    llm = FakeLLM()
+    pipeline = PMCPipeline(tmp_path, PipelineConfig(start="2020-01-01", end="2020-12-31"),
+                           client=client, pretagger=FakeTagger(), llm=llm, min_free_bytes=0)
+    pipeline.discover()
+    selected: list[str] = []
+    scored: list[str] = []
+    prepare = pipeline._prepare
+
+    def score(model: FakeLLM, retrieved: PMCArticle) -> dict[str, object]:
+        scored.append(retrieved.pmcid)
+        hit = retrieved.pmcid in {"PMC2", "PMC3", "PMC4", "PMC5"}
+        return {"likely_hit": hit, "reason": "test"}
+
+    def record(row: object, retrieved: PMCArticle) -> None:
+        assert retrieved.pmcid in scored
+        selected.append(retrieved.pmcid)
+        prepare(row, retrieved)
+
+    with patch("dgilit.pmc_pipeline._model_revision", return_value="test"):
+        with patch("dgilit.pmc_pipeline.score_paper", side_effect=score):
+            with patch.object(pipeline, "_prepare", side_effect=record):
+                pipeline.run(paper_triage=True, max_calls=1)
+                pipeline.run(paper_triage=True)
+    assert selected == ["PMC2", "PMC3", "PMC4", "PMC5"]
+    assert pipeline.store.status()["articles"] == {"complete": 4, "triage_skipped": 2}
+    saved = json.loads((tmp_path / "status.json").read_text())
+    assert saved["paper_triage"] == {"deferred": 2, "passed": 4}
+    assert not pipeline.store.meta("pilot_report")
+    assert sorted(scored) == ids
+    assert llm.calls == 4
+
+    with patch("dgilit.pmc_pipeline._model_revision", return_value="test"):
+        pipeline.run()
+    assert pipeline.store.status()["articles"] == {"complete": 6}
+    assert llm.calls == 6
+
+
+def test_strict_triage_can_scan_all_misses_with_one_cached_article(tmp_path: Path) -> None:
+    ids = [f"PMC{i}" for i in range(1, 5)]
+    client = FakeClient({pmcid: article(pmcid) for pmcid in ids})
+    llm = FakeLLM()
+    pipeline = PMCPipeline(tmp_path, PipelineConfig(start="2020-01-01", end="2020-12-31"),
+                           client=client, pretagger=FakeTagger(), llm=llm, min_free_bytes=0,
+                           cache_bytes=300)
+    with patch("dgilit.pmc_pipeline._model_revision", return_value="test"):
+        with patch("dgilit.pmc_pipeline.score_paper", return_value={"likely_hit": False, "reason": "skipped"}):
+            status = pipeline.run(paper_triage=True)
+    assert status["articles"] == {"triage_skipped": 4}
+    assert status["cache_bytes"] <= 300
+    assert status["all_articles_terminal"]
+    assert llm.calls == 0
+
+
+def test_triage_status_counts_latest_decision_for_current_text(tmp_path: Path) -> None:
+    store = Store(tmp_path, {})
+    assert store.status()["paper_triage"] == {"deferred": 0, "passed": 0}
+    with store.db:
+        store.db.execute("INSERT INTO articles(pmcid,text_hash) VALUES ('PMC1','current')")
+        store.db.execute("""
+            CREATE TABLE paper_triage (
+                pmcid TEXT, text_hash TEXT, version TEXT, likely_hit INTEGER
+            )
+            """)
+        store.db.executemany("INSERT INTO paper_triage VALUES (?,?,?,?)", [
+            ("PMC1", "current", "v1", 0),
+            ("PMC1", "current", "v2", 1),
+            ("PMC1", "older-text", "v2", 0),
+        ])
+    assert store.status()["paper_triage"] == {"deferred": 0, "passed": 1}
+
+
+def test_pipeline_retains_positive_with_unmatched_quote(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    class ParaphrasingModel(FakeLLM):
+        def invoke_json(self, system: str, user: str, schema: dict) -> SimpleNamespace:
+            response = super().invoke_json(system, user, schema)
+            response.parsed_json["evidence"] = "Drug blocks GENE."
+            return response
+
+    config = PipelineConfig(start="2020-01-01", end="2020-12-31")
+    pipeline = PMCPipeline(tmp_path, config, client=FakeClient({"PMC1": article()}),
+                           pretagger=FakeTagger(), llm=ParaphrasingModel(), min_free_bytes=0)
+    with patch("dgilit.pmc_pipeline._model_revision", return_value="test"):
+        pipeline.run()
+    task = pipeline.store.db.execute("SELECT status,result FROM tasks").fetchone()
+    assert task["status"] == "done"
+    result = json.loads(task["result"])
+    assert result["interaction"]
+    assert result["evidence_in_context"] is False

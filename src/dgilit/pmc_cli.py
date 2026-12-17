@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import subprocess
 import sys
 
 from .pmc_pipeline import CheckpointConfigurationError, DEFAULT_OUTPUT, PipelineConfig, PMCPipeline
+from .ranked_extraction import load_ranked_pmids
 from .pmc_store import ResourceLimit
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Resumable ten-year PMC drug–gene extraction")
     parser.add_argument("command", choices=["discover", "run", "status", "retry-failed", "export"])
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
@@ -20,7 +22,17 @@ def main(argv=None):
     parser.add_argument("--pilot-only", action="store_true", help="Stop after the initial 100-article / 100-inference pilot")
     parser.add_argument("--max-calls", type=int, help="Optional explicit inference cap for the full phase, after pilot")
     parser.add_argument("--detach", action="store_true", help="Run in a detached process with durable run.log (run only)")
+    priority = parser.add_mutually_exclusive_group()
+    priority.add_argument("--ranked-papers", type=Path, help="Use an experimental ranked PMCID list for run")
+    priority.add_argument("--paper-triage", action="store_true",
+                          help="Classify retrieved papers before DGI extraction")
     args = parser.parse_args(argv)
+    if (args.paper_triage or args.ranked_papers is not None) and (args.command != "run" or args.pilot_only):
+        parser.error("--paper-triage and --ranked-papers require a full run")
+    try:
+        ranked_pmids = load_ranked_pmids(args.ranked_papers) if args.ranked_papers is not None else None
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     if args.max_calls is not None and args.max_calls < 0:
         parser.error("--max-calls must be non-negative")
     if bool(args.start) != bool(args.end):
@@ -38,6 +50,10 @@ def main(argv=None):
             command.append("--pilot-only")
         if args.max_calls is not None:
             command.extend(["--max-calls", str(args.max_calls)])
+        if args.paper_triage:
+            command.append("--paper-triage")
+        if args.ranked_papers is not None:
+            command.extend(["--ranked-papers", str(args.ranked_papers.resolve())])
         with (pipeline.output / "run.log").open("a") as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                        start_new_session=True, cwd=str(pipeline.output.resolve()))
@@ -47,7 +63,8 @@ def main(argv=None):
         if args.command == "discover":
             result = pipeline.discover()
         elif args.command == "run":
-            result = pipeline.run(pilot_only=args.pilot_only, max_calls=args.max_calls)
+            result = pipeline.run(pilot_only=args.pilot_only, max_calls=args.max_calls, ranked_pmids=ranked_pmids,
+                                  paper_triage=args.paper_triage)
         elif args.command == "retry-failed":
             result = pipeline.retry_failed()
         elif args.command == "export":

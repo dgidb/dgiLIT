@@ -17,6 +17,8 @@ import time
 
 from .dgilit_models import evidence_matches_context, prepare_classification
 from .pmc import PMCArticle, PMCClient
+from .ranked_extraction import RankedDispatch
+from .paper_triage import PaperTriageDispatch, score_paper
 from .pmc_store import Store, ResourceLimit, digest, now
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / "data/pmc_last10years_2016-11-03_2026-11-03"
@@ -299,7 +301,8 @@ class PMCPipeline:
             payload = self.prompt.build_payload(context, task["drug"], task["gene"])
             response = self.llm.invoke_json(self.prompt.build_system_prompt(), self.prompt.build_user_prompt(payload), self.schema)
             result = self._classification.validate(response.parsed_json, context=context,
-                                                   candidate_drug=task["drug"], candidate_gene=task["gene"])
+                                                   candidate_drug=task["drug"], candidate_gene=task["gene"],
+                                                   allow_unmatched_positive=True)
             verified = evidence_matches_context(result.evidence, context)
             record = result.model_dump()
             record.update(evidence_in_context=verified, model_id=self.config.model_id,
@@ -336,16 +339,30 @@ class PMCPipeline:
             db.executemany("UPDATE articles SET pilot=1 WHERE pmcid=?", ((p,) for p in chosen))
         self.store.set_meta("pilot_selected", chosen)
 
-    def _phase(self, pilot=False, max_calls=None):
+    def _phase(self, pilot: bool = False, max_calls: int | None = None,
+               dispatch: RankedDispatch | PaperTriageDispatch | None = None) -> int:
         db, calls = self.store.db, 0
         selector = " AND pilot=1" if pilot else ""
         # Fetch and prepare all pilot articles even when its inference budget is spent.
         while True:
             self.store.check_space(self.min_free_bytes)
-            pending = [r[0] for r in db.execute("SELECT pmcid FROM articles WHERE status='pending'" + selector + " ORDER BY cohort_year,pmcid LIMIT 25")]
-            if pending:
-                self._fetch_batch(pending)
-            ready = db.execute("SELECT * FROM articles WHERE status IN ('ready','prepared')" + selector + " ORDER BY cohort_year,pmcid LIMIT 25").fetchall()
+            if dispatch is not None:
+                pick = dispatch.next_article()
+                pending = []
+                ready = []
+                if pick is not None:
+                    if pick["status"] == "pending":
+                        pending = [pick["pmcid"]]
+                        self._fetch_batch(pending)
+                    ready = db.execute(
+                        "SELECT * FROM articles WHERE pmcid=? AND status IN ('ready','prepared')",
+                        (pick["pmcid"],),
+                    ).fetchall()
+            else:
+                pending = [r[0] for r in db.execute("SELECT pmcid FROM articles WHERE status='pending'" + selector + " ORDER BY cohort_year,pmcid LIMIT 25")]
+                if pending:
+                    self._fetch_batch(pending)
+                ready = db.execute("SELECT * FROM articles WHERE status IN ('ready','prepared')" + selector + " ORDER BY cohort_year,pmcid LIMIT 25").fetchall()
             if not ready and not pending:
                 break
             progressed = False
@@ -354,6 +371,10 @@ class PMCPipeline:
                 cached = self.store.cache_get(row["pmcid"])
                 if cached is None:
                     self._fetch_batch([row["pmcid"]])
+                    if isinstance(dispatch, PaperTriageDispatch):
+                        # A fresh retrieval can change the text hash. Recheck the gate.
+                        progressed = True
+                        continue
                     row = db.execute("SELECT * FROM articles WHERE pmcid=?", (row["pmcid"],)).fetchone()
                     cached = self.store.cache_get(row["pmcid"])
                     if cached is None or row["status"] not in {"ready", "prepared"}:
@@ -444,15 +465,27 @@ class PMCPipeline:
         self.store.set_meta("pilot_report", report)
         print(json.dumps(report, indent=2), flush=True)
 
-    def run(self, pilot_only=False, max_calls=None):
+    def run(self, pilot_only: bool = False, max_calls: int | None = None, *,
+            ranked_pmids: tuple[str, ...] | None = None,
+            paper_triage: bool = False) -> dict[str, object]:
         """Discover, pilot, then continue the full cohort; no default corpus cap."""
+        if paper_triage and (pilot_only or ranked_pmids is not None):
+            raise ValueError("Paper triage requires a full run without an external ranking")
         with self.store.writer_lock():
             self.store.set_meta("last_run", {"status": "running", "started_at": now(), "pid": os.getpid()})
             try:
                 self._discover()
                 self._ensure_models()
-                self._select_pilot()
-                if not self.store.meta("pilot_report"):
+                if not paper_triage:
+                    with self.store.db:
+                        self.store.db.execute("""
+                            UPDATE articles SET status=CASE WHEN EXISTS (
+                                SELECT 1 FROM cached_text c WHERE c.pmcid=articles.pmcid
+                            ) THEN 'ready' ELSE 'pending' END
+                            WHERE status='triage_skipped'
+                            """)
+                    self._select_pilot()
+                if not paper_triage and not self.store.meta("pilot_report"):
                     if self.store.meta("pilot_baseline_state_bytes") is None:
                         db = self.store.db
                         baseline = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
@@ -460,8 +493,16 @@ class PMCPipeline:
                     started = time.monotonic()
                     self._phase(pilot=True, max_calls=100)
                     self._pilot_report(time.monotonic() - started)
-                if not pilot_only:
-                    self._phase(max_calls=max_calls)
+                if not pilot_only and not (paper_triage and max_calls == 0):
+                    dispatch = None
+                    if paper_triage:
+                        dispatch = PaperTriageDispatch(
+                            self.store, self._fetch_batch, lambda article: score_paper(self.llm, article),
+                            self.execution_hash,
+                        )
+                    elif ranked_pmids is not None:
+                        dispatch = RankedDispatch(self.store, ranked_pmids)
+                    self._phase(max_calls=max_calls, dispatch=dispatch)
                 self.store.set_meta("last_run", {"status": "stopped_after_pilot" if pilot_only else "finished_pass", "finished_at": now()})
             except BaseException as exc:
                 self.store.set_meta("last_run", {"status": "interrupted" if isinstance(exc, KeyboardInterrupt) else "blocked",

@@ -1,6 +1,8 @@
 """SQL lives here, independently of HTTP and the extraction implementation."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal, Any
 import json
 import sqlite3
 
@@ -72,9 +74,19 @@ class Repository:
                 "positive_contexts": sum(r["positive_contexts"] for r in cohorts),
                 "supporting_articles": sum(r["supporting_articles"] for r in cohorts), "metadata": metadata}
 
-    def contexts(self, *, drug="", gene="", article="", cohort="all", coverage="all",
-                 rating_filter="all", review_db=None, page=1, page_size=50):
+    def contexts(
+        self, *, drug: str = "", gene: str = "", article: str = "", cohort: str = "all",
+        coverage: str = "all", rating_filter: str = "all", review_db: Path | None = None,
+        page: int = 1, page_size: int = 50, view: Literal["all", "checked"] = "all",
+    ) -> dict[str, Any]:
         where = " WHERE " + POSITIVE
+        checked = view == "checked"
+        if checked:
+            where += " AND json_type(t.result,'$.evidence_in_context') IN ('true','false')"
+            where += " AND length(trim(json_extract(t.result,'$.evidence'))) > 0"
+        order = "t.updated_at DESC,t.id DESC"
+        if checked:
+            order = "json_extract(t.result,'$.evidence_in_context') DESC," + order
         params = []
         for value, fields in [(drug, ["t.drug", "t.drug_id"]), (gene, ["t.gene", "t.gene_id"]),
                 (article, ["a.title", "a.pmcid", "a.pmid"])]:
@@ -88,7 +100,7 @@ class Repository:
             where += " AND a.coverage=?"
             params.append(coverage)
         with self.connection() as db:
-            if rating_filter != "all":
+            if checked or rating_filter != "all":
                 has_ratings = False
                 if review_db is not None and review_db.is_file():
                     # Filter in SQL before counting/paging. Both databases are
@@ -97,6 +109,9 @@ class Repository:
                     has_ratings = db.execute("SELECT 1 FROM claim_reviews.sqlite_master "
                         "WHERE type='table' AND name='claim_ratings'").fetchone() is not None
                 if has_ratings:
+                    if checked:
+                        order = ("EXISTS(SELECT 1 FROM claim_reviews.claim_ratings r "
+                                 "WHERE r.task_id=t.id AND r.rating='up') DESC," + order)
                     if rating_filter == "up":
                         where += " AND t.id IN (SELECT task_id FROM claim_reviews.claim_ratings WHERE rating=?)"
                         params.append("up")
@@ -115,7 +130,7 @@ class Repository:
                 json_extract(s.metadata,'$.label') section_label,
                 json_extract(s.metadata,'$.section_type') section_type,""" + COHORT + " cohort" + ACTIVE +
                 " LEFT JOIN sections s ON s.id=t.section_id " + where +
-                " ORDER BY t.updated_at DESC,t.id DESC LIMIT ? OFFSET ?", [*params,page_size,(page-1)*page_size])]
+                " ORDER BY " + order + " LIMIT ? OFFSET ?", [*params,page_size,(page-1)*page_size])]
         return {"items": rows, "total": total, "page": page, "page_size": page_size, "read_at": utcnow()}
 
     def require_positive_claim(self, task_id):

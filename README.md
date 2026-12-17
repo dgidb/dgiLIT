@@ -226,6 +226,12 @@ previous Qwen implementation are no longer accepted.
 
 ### Resumable ten-year PMC extraction
 
+The optional paper classifier runs after text retrieval and prioritizes likely
+sources of experimentally tested drug–gene pairs. Start a full run with
+`--paper-triage` to enable it. The
+[paper triage guide](docs/foundation-pilot.md#automatic-background-triage)
+explains the model, queue policy, saved decisions, and pilot results.
+
 See the [workflow and CLI guide](notebooks/pmc_last10years/README.md) for setup,
 command examples, status-field explanations, stopping/resuming, and exported data.
 

@@ -96,16 +96,18 @@ def validate_classification(value, *, version: str, context: str,
 
 
 def _validate_classification(value, result_model: type[InteractionClassificationResult], *,
-                             version: str, context: str, candidate_drug: str, candidate_gene: str):
+                             version: str, context: str, candidate_drug: str, candidate_gene: str,
+                             allow_unmatched_positive: bool = False) -> InteractionClassificationResult:
     if isinstance(value, BaseModel):
         value = value.model_dump()
     result = result_model.model_validate(value)
     if version == "v3" and (result.drug != candidate_drug or result.gene != candidate_gene):
         raise ValueError("Classification changed candidate identity")
     verified = evidence_matches_context(result.evidence, context)
-    if result.interaction and not verified:
+    relaxed = allow_unmatched_positive and result.interaction and bool((result.evidence or "").strip())
+    if result.interaction and not verified and not relaxed:
         raise ValueError("Positive classification lacks a verifiable direct evidence quote")
-    if version == "v3" and result.evidence and not verified:
+    if version == "v3" and result.evidence and not verified and not relaxed:
         raise ValueError("Evidence is not a direct quote from the context")
     return result
 
@@ -178,9 +180,11 @@ class PreparedClassification:
     result_model: type[InteractionClassificationResult]
     schema: dict[str, Any]
 
-    def validate(self, value, *, context: str, candidate_drug: str, candidate_gene: str):
+    def validate(self, value: object, *, context: str, candidate_drug: str, candidate_gene: str,
+                 allow_unmatched_positive: bool = False) -> InteractionClassificationResult:
         return _validate_classification(value, self.result_model, version=self.prompt.version,
-                                        context=context, candidate_drug=candidate_drug, candidate_gene=candidate_gene)
+                                        context=context, candidate_drug=candidate_drug, candidate_gene=candidate_gene,
+                                        allow_unmatched_positive=allow_unmatched_positive)
 
 
 def prepare_classification(version: str) -> PreparedClassification:
