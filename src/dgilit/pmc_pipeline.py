@@ -15,6 +15,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+from .tagging.models import TaggedTextBlock
+from .candidate_pairs import local_candidates, mapping_issue
 from .dgilit_models import evidence_matches_context, prepare_classification
 from .pmc import PMCArticle, PMCClient
 from .ranked_extraction import RankedDispatch
@@ -34,8 +36,17 @@ class PipelineConfig:
     ner_overlap: int = 64
     context_overlap: int = 256
     schema_version: int = 1
+    pair_strategy: str = "section"
+
+    def checkpoint_config(self) -> dict[str, str | int]:
+        config = asdict(self)
+        if self.pair_strategy == "section":
+            config.pop("pair_strategy")
+        return config
 
     def __post_init__(self):
+        if self.pair_strategy not in {"section", "sentence", "adjacent", "ranked"}:
+            raise ValueError("Unknown pair strategy")
         if date.fromisoformat(self.start) > date.fromisoformat(self.end):
             raise ValueError("Start date must not follow end date")
         if self.max_tokens <= 0 or min(self.ner_overlap, self.context_overlap) < 0:
@@ -72,12 +83,14 @@ def _model_revision(model_id):
 
 class PMCPipeline:
     def __init__(self, output=DEFAULT_OUTPUT, config=None, client=None, pretagger=None,
-                 llm=None, min_free_bytes=10 * 1024**3, cache_bytes=10 * 1024**3, *, prompt_version=None):
+                 llm=None, min_free_bytes=10 * 1024**3, cache_bytes=10 * 1024**3, *, prompt_version=None, pair_strategy=None):
         self.output = Path(output)
         saved = _read_checkpoint_config(self.output)
         config = config or saved or PipelineConfig()
         self.config = replace(config, prompt_version=prompt_version) if prompt_version is not None else config
-        self.store = Store(self.output, asdict(self.config))
+        if pair_strategy is not None:
+            self.config = replace(self.config, pair_strategy=pair_strategy)
+        self.store = Store(self.output, self.config.checkpoint_config())
         self.client = client or PMCClient()
         self.pretagger, self.llm = pretagger, llm
         self.min_free_bytes, self.cache_bytes = min_free_bytes, cache_bytes
@@ -182,7 +195,7 @@ class PMCPipeline:
             self.store.write_status()
             raise
 
-    def _ensure_models(self):
+    def _ensure_models(self, *, load_ner: bool = True) -> None:
         if self._classification is None:
             self._classification = prepare_classification(self.config.prompt_version)
             self.prompt = self._classification.prompt
@@ -190,7 +203,7 @@ class PMCPipeline:
         if self.llm is None:
             from .qwen import Qwen3JsonClient
             self.llm = Qwen3JsonClient(self.config.model_id, self.config.max_tokens, 0.0)
-        if self.pretagger is None:
+        if load_ner and self.pretagger is None:
             from .tagging import BioBertEntityTagger, EntityPreTaggingService, TaggerConfig, ViccNormalizer, SQLiteNormalizerCache
             self.pretagger = EntityPreTaggingService(
                 tagger=BioBertEntityTagger(TaggerConfig(long_text_overlap=self.config.ner_overlap)),
@@ -209,7 +222,7 @@ class PMCPipeline:
                     versions[package] = importlib.metadata.version(package)
                 except importlib.metadata.PackageNotFoundError:
                     versions[package] = "missing"
-            fingerprint = {"config": asdict(self.config), "model_revisions": revisions,
+            fingerprint = {"config": self.config.checkpoint_config(), "model_revisions": revisions,
                            "packages": versions, "prompt_hash": digest(self.prompt.build_system_prompt())}
             previous = self.store.meta("execution_fingerprint")
             if previous and previous != fingerprint:
@@ -241,7 +254,9 @@ class PMCPipeline:
                      article.pmid, article.title, article.publication_year, article.license, text_hash,
                      len(article.sections), error, now(), pmcid))
 
-    def _prepare(self, row, article):
+    def _prepare(
+        self, row: sqlite3.Row, article: PMCArticle, *, saved_tags: dict[int, TaggedTextBlock] | None = None,
+    ) -> None:
         db = self.store.db
         for index, section in enumerate(article.sections):
             section_hash = digest(section.text)
@@ -250,31 +265,52 @@ class PMCPipeline:
                 db.execute("INSERT OR REPLACE INTO sections VALUES (?,?,?,?,?,?)",
                            (section_id, article.pmcid, row["text_hash"], index, section_hash,
                             json.dumps(section.model_dump(exclude={"text"}))))
-            block = None
-            for attempt in range(3):
-                block = self.pretagger.tag_block(section.text, article.pmid, section_id)
-                if not any(m.concept and m.concept.error_message for m in block.entities):
-                    break
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
+            if saved_tags is not None:
+                block = saved_tags[index]
+            else:
+                for attempt in range(3):
+                    block = self.pretagger.tag_block(section.text, article.pmid, section_id)
+                    if not any(m.concept and m.concept.error_message for m in block.entities):
+                        break
+                    if attempt < 2:
+                        time.sleep(2 ** attempt)
+            local = self.config.pair_strategy != "section"
+            issues = {i: issue for i, mention in enumerate(block.entities)
+                      if local and (issue := mapping_issue(mention, block))}
             with db:
-                for mention in block.entities:
+                for i, mention in enumerate(block.entities):
                     entity_id = digest([section_id, mention.entity_type, mention.start, mention.end])
                     data = mention.model_dump()
+                    if i in issues:
+                        data["mapping_review_reason"] = issues[i]
                     if data.get("concept"):
                         data["concept"].pop("raw_response", None)
                     db.execute("INSERT OR REPLACE INTO entities VALUES (?,?,?,?)",
                                (entity_id, section_id, article.pmcid, json.dumps(data)))
             if any(m.concept and m.concept.error_message for m in block.entities):
                 raise RuntimeError("Transient entity normalization failures; entities retained for retry")
-            candidates = {}
-            for kind in ["drug", "gene"]:
-                candidates[kind] = {m.concept_id: m.concept_label for m in block.entities
-                                    if m.entity_type == kind and m.is_grounded and m.concept_label}
-            for (drug_id, drug), (gene_id, gene) in itertools.product(
-                    sorted(candidates["drug"].items()), sorted(candidates["gene"].items())):
-                for start, end in self.llm.context_windows(self.prompt, section.text, drug, gene, self.schema,
-                                                          self.config.context_overlap):
+            if local:
+                proposals = (
+                    (candidate.drug_id, candidate.drug, candidate.gene_id, candidate.gene,
+                     candidate.start, candidate.end, candidate.rank, candidate.cue)
+                    for candidate in local_candidates(
+                        block, adjacent=self.config.pair_strategy != "sentence", issues=issues,
+                    )
+                )
+            else:
+                drugs = {m.concept_id: m.concept_label for m in block.grounded_drugs if m.concept_label}
+                genes = {m.concept_id: m.concept_label for m in block.grounded_genes if m.concept_label}
+                proposals = (
+                    (drug_id, drug, gene_id, gene, 0, len(section.text), 0, "section_cooccurrence")
+                    for (drug_id, drug), (gene_id, gene) in itertools.product(sorted(drugs.items()), sorted(genes.items()))
+                )
+            for drug_id, drug, gene_id, gene, passage_start, passage_end, rank, cue in proposals:
+                passage = section.text[passage_start:passage_end]
+                for start, end in self.llm.context_windows(
+                    self.prompt, passage, drug, gene, self.schema, self.config.context_overlap,
+                ):
+                    start += passage_start
+                    end += passage_start
                     context_hash = digest(section.text[start:end])
                     task_id = digest([section_id, context_hash, start, end, drug_id, gene_id, self.execution_hash])
                     with db:
@@ -283,6 +319,8 @@ class PMCPipeline:
                              drug_id,gene_id,drug,gene,config_hash,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                             (task_id, article.pmcid, row["text_hash"], section_id, index, start, end, context_hash,
                              drug_id, gene_id, drug, gene, self.execution_hash, now()))
+                        if local:
+                            db.execute("INSERT OR REPLACE INTO candidate_cues VALUES (?,?,?)", (task_id, rank, cue))
         count = db.execute("SELECT count(*) FROM tasks WHERE pmcid=? AND article_hash=?",
                            (article.pmcid, row["text_hash"])).fetchone()[0]
         with db:
@@ -303,8 +341,14 @@ class PMCPipeline:
             result = self._classification.validate(response.parsed_json, context=context,
                                                    candidate_drug=task["drug"], candidate_gene=task["gene"],
                                                    allow_unmatched_positive=True)
-            verified = evidence_matches_context(result.evidence, context)
             record = result.model_dump()
+            if self.config.prompt_version == "v4":
+                verified = bool(result.evidence and result.evidence in context)
+                if verified:
+                    start = task["context_start"] + context.index(result.evidence)
+                    record.update(evidence_start=start, evidence_end=start + len(result.evidence))
+            else:
+                verified = evidence_matches_context(result.evidence, context)
             record.update(evidence_in_context=verified, model_id=self.config.model_id,
                           prompt_version=self.config.prompt_version, temperature=0, enable_thinking=False,
                           generation_stats=getattr(self.llm, "last_generation_stats", {}))
@@ -385,8 +429,8 @@ class PMCPipeline:
                         self._prepare(row, article)
                         progressed = True
                     while max_calls is None or calls < max_calls:
-                        task = db.execute("SELECT * FROM tasks WHERE pmcid=? AND article_hash=? AND status='pending' ORDER BY id LIMIT 1",
-                                          (row["pmcid"], row["text_hash"])).fetchone()
+                        task = db.execute("SELECT tasks.* FROM tasks LEFT JOIN candidate_cues ON candidate_cues.task_id=tasks.id WHERE pmcid=? AND article_hash=? AND status='pending' ORDER BY CASE WHEN ?='ranked' THEN candidate_cues.rank END DESC, tasks.id LIMIT 1",
+                                          (row["pmcid"], row["text_hash"], self.config.pair_strategy)).fetchone()
                         if task is None:
                             break
                         self.store.check_space(self.min_free_bytes)

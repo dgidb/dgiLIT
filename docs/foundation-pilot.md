@@ -146,3 +146,31 @@ high-yield papers received an abstract zero and skipped full-text review.
 Those results motivated a second look at keyword hits assigned an
 abstract zero. The integrated scheduler remains
 opt-in while the follow-up ranking is evaluated.
+
+
+## Drug–gene candidate replay
+
+Run the comparison from the `ner-revisit-2` worktree. Point it at the
+original PMC checkpoint directory. The command reads its SQLite database,
+grounded mentions, and cached text. It reports distinct article–drug–gene
+pairs and candidate passages on the papers with original positive calls.
+Pass `--review-db /path/to/reviews.sqlite` to compare retention of pairs
+with at least one curator-approved claim.
+
+```sh
+python -m dgilit.pair_replay /path/to/original/checkpoint > pair-comparison.json
+python -m dgilit.pair_replay /path/to/original/checkpoint \
+  --output /path/to/new/v4-smoke --max-calls 3
+```
+
+Omit `--max-calls` for a full fresh replay. Use a new output directory for
+each inference run. The fresh replay uses recorded tags and paper text,
+the original model and model settings, and the v4 classification contract.
+Choose `--strategy sentence`, `adjacent`, or `ranked`. Ranked uses the
+adjacent candidate set and orders its tasks using experimental cues.
+
+For new PMC runs, `--pair-strategy` and `--prompt-version v4` opt into the
+experimental changes. Export exposes mapping review reasons, candidate cues,
+classification rationales, and section-relative offsets for verbatim evidence.
+Inspect lost and newly surfaced pairs with the source text before interpreting
+changes in baseline pair retention as changes in precision or recall.

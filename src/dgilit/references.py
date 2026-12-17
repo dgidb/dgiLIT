@@ -39,7 +39,7 @@ def assemble_system_prompt(
 ) -> str:
     """Also used by the review client to verify the actual system prompt hash."""
     template = (prompt_dir / f"{version}.text").read_text(encoding="utf-8")
-    if version != "v3":
+    if version not in {"v3", "v4"}:
         return template
     sections = [template]
     for filename in REFERENCE_FILES:

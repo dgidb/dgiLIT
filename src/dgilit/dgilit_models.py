@@ -66,15 +66,20 @@ class _V3Result(InteractionClassificationResult):
 
 def classification_result_model(version: str) -> type[InteractionClassificationResult]:
     """Select the strict v3 contract without changing legacy parsing."""
-    if version != "v3":
+    if version not in {"v3", "v4"}:
         return InteractionClassificationResult
-    return _v3_result_model(load_vocabulary())
+    return _strict_result_model(load_vocabulary(), version)
 
 
-def _v3_result_model(vocabulary: dict[str, dict]) -> type[_V3Result]:
+def _strict_result_model(vocabulary: dict[str, dict], version: str) -> type[_V3Result]:
     labels = tuple(sorted(vocabulary))
+    extra = {}
+    if version == "v4":
+        extra["rationale"] = (str, Field(min_length=1, pattern=r"\S"))
+        extra["review_required"] = (bool, Field(strict=True))
     model = create_model(
-        "InteractionClassificationResultV3", __base__=_V3Result,
+        f"InteractionClassificationResult{version.upper()}", __base__=_V3Result,
+        **extra,
         interaction_type=(Literal[labels] | None, ...),
         directionality=(Literal["activating", "inhibiting", "unclear"] | None, ...),
     )
@@ -101,13 +106,21 @@ def _validate_classification(value, result_model: type[InteractionClassification
     if isinstance(value, BaseModel):
         value = value.model_dump()
     result = result_model.model_validate(value)
-    if version == "v3" and (result.drug != candidate_drug or result.gene != candidate_gene):
+    if version in {"v3", "v4"} and (result.drug != candidate_drug or result.gene != candidate_gene):
         raise ValueError("Classification changed candidate identity")
+    if version == "v4":
+        if result.evidence is not None and (not result.evidence.strip() or result.evidence not in context):
+            raise ValueError("Evidence must be an exact substring of the context")
+        if getattr(result, "review_required") and result.interaction:
+            raise ValueError("Review decisions cannot be accepted claims")
+        if result.interaction and result.interaction_type == "other/unknown":
+            raise ValueError("Untypeable interactions require review")
+        return result
     verified = evidence_matches_context(result.evidence, context)
     relaxed = allow_unmatched_positive and result.interaction and bool((result.evidence or "").strip())
     if result.interaction and not verified and not relaxed:
         raise ValueError("Positive classification lacks a verifiable direct evidence quote")
-    if version == "v3" and result.evidence and not verified and not relaxed:
+    if version in {"v3", "v4"} and result.evidence and not verified and not relaxed:
         raise ValueError("Evidence is not a direct quote from the context")
     return result
 
@@ -190,10 +203,10 @@ class PreparedClassification:
 def prepare_classification(version: str) -> PreparedClassification:
     """Assemble the prompt and schema before starting inference."""
     prompt = InteractionClassificationPrompt(version)
-    if version == "v3":
+    if version in {"v3", "v4"}:
         vocabulary = load_vocabulary(prompt.REF_DIR)
         prompt._system_prompt = prompt._assemble_system_prompt(vocabulary=vocabulary)
-        model = _v3_result_model(vocabulary)
+        model = _strict_result_model(vocabulary, version)
         schema = model.model_json_schema()
         model._default_schema = deepcopy(schema)
     else:

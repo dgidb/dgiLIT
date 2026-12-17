@@ -16,7 +16,7 @@ def export_run(store, min_free_bytes):
     active = " JOIN articles a ON a.pmcid=t.pmcid AND a.text_hash=t.article_hash "
     aggregates = '''SELECT t.pmcid,a.pmid,t.drug_id,t.gene_id,min(t.drug) drug,min(t.gene) gene,
         count(*) context_count,sum(t.status='done') completed_contexts,
-        sum(t.status!='done') unresolved_contexts,
+        sum(t.status!='done' OR coalesce(json_extract(t.result,'$.review_required'),0)=1) unresolved_contexts,
         sum(CASE WHEN t.status='done' AND json_extract(t.result,'$.interaction')=1 THEN 1 ELSE 0 END) positive_contexts,
         json_group_array(CASE WHEN t.status='done' AND json_extract(t.result,'$.interaction')=1 THEN t.id END) supporting_task_ids,
         a.text_hash,a.status article_status,min(t.config_hash) config_hash,
@@ -39,19 +39,25 @@ def export_run(store, min_free_bytes):
             json_extract(e.data,'$.entity_type') entity_type,json_extract(e.data,'$.text') mention,
             json_extract(e.data,'$.start') start,json_extract(e.data,'$.end') end,
             json_extract(e.data,'$.concept.concept_id') concept_id,
-            json_extract(e.data,'$.concept.concept_label') concept_label,e.data
+            json_extract(e.data,'$.concept.concept_label') concept_label,
+            json_extract(e.data,'$.mapping_review_reason') mapping_review_reason,e.data
             FROM entities e JOIN sections s ON e.section_id=s.id
             JOIN articles a ON s.pmcid=a.pmcid AND s.article_hash=a.text_hash ORDER BY e.id''',
         "classifications": '''SELECT t.*,a.pmid,json_extract(t.result,'$.interaction') interaction,
             json_extract(t.result,'$.evidence') evidence,json_extract(t.result,'$.interaction_type') interaction_type,
             json_extract(t.result,'$.directionality') directionality,
+            json_extract(t.result,'$.rationale') rationale,
+            json_extract(t.result,'$.review_required') review_required,
+            json_extract(t.result,'$.evidence_start') evidence_start,
+            json_extract(t.result,'$.evidence_end') evidence_end,
+            c.rank candidate_rank,c.cue candidate_cue,
             json_extract(t.result,'$.model_id') model_id,json_extract(t.result,'$.prompt_version') prompt_version
-            FROM tasks t ''' + active + " ORDER BY t.id",
+            FROM tasks t LEFT JOIN candidate_cues c ON c.task_id=t.id ''' + active + " ORDER BY t.id",
         "article_pairs": paired,
         "positive_interactions": "SELECT * FROM (" + paired + ") WHERE positive_contexts>0",
         "failures": "SELECT * FROM failures ORDER BY id",
     }
-    integers = {"cohort_year", "pilot", "section_count", "expected", "received", "section_index", "context_start", "context_end",
+    integers = {"candidate_rank", "review_required", "evidence_start", "evidence_end", "cohort_year", "pilot", "section_count", "expected", "received", "section_index", "context_start", "context_end",
                 "attempts", "start", "end", "context_count", "completed_contexts", "unresolved_contexts", "positive_contexts", "resolved"}
     manifest = {"generation": generation, "config": store.meta("config"),
                 "execution_fingerprint": store.meta("execution_fingerprint"), "status": store.status(), "datasets": {}}

@@ -52,6 +52,9 @@ class Store:
           text_hash TEXT, metadata TEXT);
         CREATE TABLE IF NOT EXISTS entities (
           id TEXT PRIMARY KEY, section_id TEXT, pmcid TEXT, data TEXT);
+        CREATE TABLE IF NOT EXISTS candidate_cues (
+          task_id TEXT PRIMARY KEY, rank INTEGER NOT NULL, cue TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS tasks (
           id TEXT PRIMARY KEY, pmcid TEXT, article_hash TEXT, section_id TEXT,
           section_index INTEGER, context_start INTEGER, context_end INTEGER,
