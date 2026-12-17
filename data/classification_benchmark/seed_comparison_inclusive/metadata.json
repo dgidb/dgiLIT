@@ -1,0 +1,16 @@
+{
+  "model_id": "mlx-community/Qwen3-14B-4bit",
+  "max_tokens": 1000,
+  "temperature": 0,
+  "enable_thinking": false,
+  "benchmark_sha256": "4935964202d67718fe4844fcfb4f0aa118a77f5202f835e9e72bf19b8a97ffeb",
+  "model_revision": "a4d9b2df59d2c150bef02fcbe0d91046b7ca33a4",
+  "packages": {
+    "mlx": "0.32.4",
+    "mlx-lm": "0.32.2",
+    "pydantic": "2.11.9",
+    "wags-llm": "0.2.2.dev2+g4aefb2c1e"
+  },
+  "reused_v2_from": "data/classification_benchmark/seed_comparison",
+  "baseline_results_sha256": "0db261b5445bd41aad7f5e236ee0bc4c16146a2ab44c2be2f2c0cd7d94711718"
+}
