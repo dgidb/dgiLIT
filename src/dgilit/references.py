@@ -34,12 +34,16 @@ def load_vocabulary(ref_dir: Path = REF_DIR) -> dict[str, dict]:
     return vocabulary
 
 
+EXACT_EVIDENCE_PROMPT_VERSIONS = frozenset({"v4", "v5"})
+VOCABULARY_PROMPT_VERSIONS = EXACT_EVIDENCE_PROMPT_VERSIONS | {"v3"}
+
+
 def assemble_system_prompt(
     version: str, prompt_dir: Path, ref_dir: Path = REF_DIR, *, vocabulary: dict[str, dict] | None = None,
 ) -> str:
     """Also used by the review client to verify the actual system prompt hash."""
     template = (prompt_dir / f"{version}.text").read_text(encoding="utf-8")
-    if version not in {"v3", "v4"}:
+    if version not in VOCABULARY_PROMPT_VERSIONS:
         return template
     sections = [template]
     for filename in REFERENCE_FILES:

@@ -54,7 +54,8 @@ export type Detail = ClaimAssessment & {
     context_start: number; context_end: number; config_hash: string; attempts: number;
     elapsed_seconds: number | null; updated_at: string;
     section_metadata?: { section_type?: string; label?: string; section_id?: string; parent_label?: string; source?: string };
-    result: { evidence?: string; evidence_in_context?: boolean; interaction_type?: string; directionality?: string;
+    result: { evidence?: string; evidence_in_context?: boolean; chain_of_reasoning?: string | null;
+      interaction_type?: string; directionality?: string;
       model_id?: string; prompt_version?: string; generation_stats?: Record<string, unknown>; [key: string]: unknown };
     [key: string]: unknown;
   };

@@ -122,7 +122,9 @@ def _load_snapshot(
     return article, blocks
 
 
-def classify(checkpoint: Path, output: Path, strategy: str, max_calls: int | None) -> dict[str, Any]:
+def classify(
+    checkpoint: Path, output: Path, strategy: str, max_calls: int | None, *, prompt_version: str = "v4",
+) -> dict[str, Any]:
     """Run the revised classifier on frozen article text and tags in a separate checkpoint."""
     from dataclasses import replace
     from .pmc import PMCArticle
@@ -135,7 +137,7 @@ def classify(checkpoint: Path, output: Path, strategy: str, max_calls: int | Non
     with sqlite3.connect(uri, uri=True) as source:
         source.row_factory = sqlite3.Row
         saved = json.loads(source.execute("SELECT value FROM meta WHERE key='config'").fetchone()[0])
-        config = replace(PipelineConfig(**saved), prompt_version="v4", pair_strategy=strategy)
+        config = replace(PipelineConfig(**saved), prompt_version=prompt_version, pair_strategy=strategy)
         pipeline = PMCPipeline(output, config=config)
         db = pipeline.store.db
         try:
@@ -206,17 +208,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--review-db", type=Path, help="Read curator ratings from the client review database")
-    parser.add_argument("--output", type=Path, help="Run fresh v4 inference into this new directory")
+    parser.add_argument("--output", type=Path, help="Run fresh inference into this new directory")
+    parser.add_argument("--prompt-version", choices=["v4", "v5"],
+                        help="Classifier prompt for fresh inference (defaults to v4)")
     parser.add_argument("--strategy", choices=["sentence", "adjacent", "ranked"], default="ranked")
     parser.add_argument("--max-calls", type=int, help="Optional cap for a fresh inference smoke run")
     args = parser.parse_args()
     if args.max_calls is not None and (args.output is None or args.max_calls < 0):
         parser.error("--max-calls requires --output and a nonnegative value")
+    if args.prompt_version is not None and args.output is None:
+        parser.error("--prompt-version requires --output")
     if args.review_db is not None and args.output is not None:
         parser.error("--review-db applies to the comparison report")
     result = (
         compare(args.checkpoint, args.review_db) if args.output is None
-        else classify(args.checkpoint, args.output, args.strategy, args.max_calls)
+        else classify(args.checkpoint, args.output, args.strategy, args.max_calls,
+                      prompt_version=args.prompt_version or "v4")
     )
     print(json.dumps(result, indent=2))
 

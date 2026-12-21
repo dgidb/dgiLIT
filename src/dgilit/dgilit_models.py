@@ -9,7 +9,13 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from wags_llm.prompts import BasePromptTemplate
-from .references import REF_DIR, assemble_system_prompt, load_vocabulary
+from .references import (
+    EXACT_EVIDENCE_PROMPT_VERSIONS,
+    REF_DIR,
+    VOCABULARY_PROMPT_VERSIONS,
+    assemble_system_prompt,
+    load_vocabulary,
+)
 
 
 class InteractionClassificationResult(BaseModel):
@@ -65,8 +71,8 @@ class _V3Result(InteractionClassificationResult):
 
 
 def classification_result_model(version: str) -> type[InteractionClassificationResult]:
-    """Select the strict v3 contract without changing legacy parsing."""
-    if version not in {"v3", "v4"}:
+    """Select the classification contract pinned to the given prompt."""
+    if version not in VOCABULARY_PROMPT_VERSIONS:
         return InteractionClassificationResult
     return _strict_result_model(load_vocabulary(), version)
 
@@ -74,8 +80,9 @@ def classification_result_model(version: str) -> type[InteractionClassificationR
 def _strict_result_model(vocabulary: dict[str, dict], version: str) -> type[_V3Result]:
     labels = tuple(sorted(vocabulary))
     extra = {}
-    if version == "v4":
-        extra["rationale"] = (str, Field(min_length=1, pattern=r"\S"))
+    if version in EXACT_EVIDENCE_PROMPT_VERSIONS:
+        reason_field = "chain_of_reasoning" if version == "v5" else "rationale"
+        extra[reason_field] = (str, Field(min_length=1, pattern=r"\S"))
         extra["review_required"] = (bool, Field(strict=True))
     model = create_model(
         f"InteractionClassificationResult{version.upper()}", __base__=_V3Result,
@@ -106,9 +113,9 @@ def _validate_classification(value, result_model: type[InteractionClassification
     if isinstance(value, BaseModel):
         value = value.model_dump()
     result = result_model.model_validate(value)
-    if version in {"v3", "v4"} and (result.drug != candidate_drug or result.gene != candidate_gene):
+    if version in VOCABULARY_PROMPT_VERSIONS and (result.drug != candidate_drug or result.gene != candidate_gene):
         raise ValueError("Classification changed candidate identity")
-    if version == "v4":
+    if version in EXACT_EVIDENCE_PROMPT_VERSIONS:
         if result.evidence is not None and (not result.evidence.strip() or result.evidence not in context):
             raise ValueError("Evidence must be an exact substring of the context")
         if getattr(result, "review_required") and result.interaction:
@@ -120,7 +127,7 @@ def _validate_classification(value, result_model: type[InteractionClassification
     relaxed = allow_unmatched_positive and result.interaction and bool((result.evidence or "").strip())
     if result.interaction and not verified and not relaxed:
         raise ValueError("Positive classification lacks a verifiable direct evidence quote")
-    if version in {"v3", "v4"} and result.evidence and not verified and not relaxed:
+    if version == "v3" and result.evidence and not verified and not relaxed:
         raise ValueError("Evidence is not a direct quote from the context")
     return result
 
@@ -203,7 +210,7 @@ class PreparedClassification:
 def prepare_classification(version: str) -> PreparedClassification:
     """Assemble the prompt and schema before starting inference."""
     prompt = InteractionClassificationPrompt(version)
-    if version in {"v3", "v4"}:
+    if version in VOCABULARY_PROMPT_VERSIONS:
         vocabulary = load_vocabulary(prompt.REF_DIR)
         prompt._system_prompt = prompt._assemble_system_prompt(vocabulary=vocabulary)
         model = _strict_result_model(vocabulary, version)

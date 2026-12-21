@@ -50,3 +50,36 @@ def test_v4_requires_exact_evidence_even_when_legacy_relaxation_is_enabled(quote
     else:
         with pytest.raises(ValueError, match="exact substring"):
             classification.validate(value, **arguments)
+
+
+def test_v5_requires_experimental_reasoning_and_verbatim_evidence() -> None:
+    context = "Copper inhibited GENE activity in the purified enzyme assay."
+    classification = prepare_classification("v5")
+    arguments = dict(context=context, candidate_drug="Copper", candidate_gene="GENE",
+                     allow_unmatched_positive=True)
+    value = dict(
+        drug="Copper", gene="GENE", interaction=True, interaction_type="inhibitor",
+        directionality="inhibiting", evidence=context, review_required=False,
+        chain_of_reasoning="Copper was added, and the measured GENE enzyme activity decreased.",
+    )
+
+    assert classification.validate(value, **arguments).model_dump()["chain_of_reasoning"]
+    with pytest.raises(ValueError, match="chain_of_reasoning"):
+        classification.validate({**value, "chain_of_reasoning": " "}, **arguments)
+    with pytest.raises(ValueError, match="exact substring"):
+        classification.validate({**value, "evidence": context.lower()}, **arguments)
+
+
+def test_v5_requires_reasoning_for_negatives_and_accepts_an_absent_quote() -> None:
+    classification = prepare_classification("v5")
+    arguments = dict(context="Serine was in the medium.", candidate_drug="Serine", candidate_gene="GENE")
+    value = dict(
+        drug="Serine", gene="GENE", interaction=False, interaction_type=None,
+        directionality=None, evidence=None, review_required=False,
+    )
+
+    with pytest.raises(ValueError, match="chain_of_reasoning"):
+        classification.validate(value, **arguments)
+    assert not classification.validate(
+        {**value, "chain_of_reasoning": "Serine was a medium component."}, **arguments,
+    ).interaction

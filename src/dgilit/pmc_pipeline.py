@@ -18,6 +18,7 @@ import time
 from .tagging.models import TaggedTextBlock
 from .candidate_pairs import local_candidates, mapping_issue
 from .dgilit_models import evidence_matches_context, prepare_classification
+from .references import EXACT_EVIDENCE_PROMPT_VERSIONS
 from .pmc import PMCArticle, PMCClient
 from .ranked_extraction import RankedDispatch
 from .paper_triage import PaperTriageDispatch, score_paper
@@ -342,7 +343,7 @@ class PMCPipeline:
                                                    candidate_drug=task["drug"], candidate_gene=task["gene"],
                                                    allow_unmatched_positive=True)
             record = result.model_dump()
-            if self.config.prompt_version == "v4":
+            if self.config.prompt_version in EXACT_EVIDENCE_PROMPT_VERSIONS:
                 verified = bool(result.evidence and result.evidence in context)
                 if verified:
                     start = task["context_start"] + context.index(result.evidence)
