@@ -18,7 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
     parser.add_argument("--start", help="Inclusive publication date YYYY-MM-DD (new runs)")
     parser.add_argument("--end", help="Inclusive publication date YYYY-MM-DD (new runs)")
-    parser.add_argument("--prompt-version", choices=["v1", "v2", "v3", "v4"], help="Prompt for new runs; v3 is opt-in")
+    parser.add_argument("--prompt-version", choices=["v1", "v2", "v3", "v4", "v5"], help="Classifier prompt for a new run")
     parser.add_argument("--pair-strategy", choices=["section", "sentence", "adjacent", "ranked"],
                         help="Candidate strategy for a new run")
     parser.add_argument("--pilot-only", action="store_true", help="Stop after the initial 100-article / 100-inference pilot")

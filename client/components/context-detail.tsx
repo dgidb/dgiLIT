@@ -51,6 +51,7 @@ function ContextDetailContent({ taskId }: { taskId: string }) {
   }
   const t = detail?.task;
   const r = t?.result;
+  const reasoning = typeof r?.chain_of_reasoning === "string" ? r.chain_of_reasoning.trim() : "";
   const fingerprint = detail?.metadata.execution_fingerprint;
   return <><Header/><main className="shell main detail-main"><Link href={returnTo} className="back-link"><ArrowLeft size={15}/>Back to results</Link>
     {error ? <div className="empty-state error-state" role="alert"><h1>Context unavailable</h1><p>{error}</p><Link href={returnTo} className="button secondary">Return to results</Link></div> : !detail || !t || !r ? <div className="empty-state"><RefreshCw className="spin"/><p>Reading saved provenance…</p></div> : <>
@@ -60,6 +61,10 @@ function ContextDetailContent({ taskId }: { taskId: string }) {
       <div className="detail-layout"><div className="detail-content">
         <section className="card evidence-card"><div className="section-heading"><h2>Supporting evidence</h2><span className={`verification ${r.evidence_in_context ? "verified" : ""}`}><ShieldCheck size={14}/>{r.evidence_in_context ? "Quote verified when classified" : r.evidence_in_context === false ? "Quote does not match source text verbatim" : "Verification not recorded"}</span></div>
           <blockquote>{String(r.evidence || "No supporting quote was saved.")}</blockquote><div className="quote-caption"><FileText size={14}/>{t.section_metadata?.label || t.section_metadata?.section_type || "Section unspecified"}{t.section_metadata?.parent_label ? ` · ${t.section_metadata.parent_label}` : ""}</div>
+          {reasoning && <div className="claim-reasoning">
+            <h3>Chain of reasoning</h3>
+            <p>{reasoning}</p>
+          </div>}
           <ClaimRatingControls taskId={taskId} assessment={{ rating: detail.rating, rated_at: detail.rated_at, error_reasons: detail.error_reasons ?? [] }}
             onSaved={assessment => setDetail(previous => previous?.task.id === taskId ? { ...previous, ...assessment } : previous)}/>
           <MetaGrid rows={[["Requested drug", `${t.drug} · ${t.drug_id}`], ["Requested gene", `${t.gene} · ${t.gene_id}`], ["Interaction type", r.interaction_type], ["Directionality", r.directionality]]}/>

@@ -47,6 +47,7 @@ def export_run(store, min_free_bytes):
             json_extract(t.result,'$.evidence') evidence,json_extract(t.result,'$.interaction_type') interaction_type,
             json_extract(t.result,'$.directionality') directionality,
             json_extract(t.result,'$.rationale') rationale,
+            json_extract(t.result,'$.chain_of_reasoning') chain_of_reasoning,
             json_extract(t.result,'$.review_required') review_required,
             json_extract(t.result,'$.evidence_start') evidence_start,
             json_extract(t.result,'$.evidence_end') evidence_end,
